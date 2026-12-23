@@ -1,0 +1,15 @@
+[Unit]
+Description=Vision OS Sealed Pack Integrity Verifier
+DefaultDependencies=no
+After=local-fs.target
+Before=vision-llm.service vision-daemon.service vision-voice.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/vision/venv/bin/vision-verify
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

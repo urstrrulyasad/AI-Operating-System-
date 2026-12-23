@@ -1,0 +1,29 @@
+[Unit]
+Description=Vision OS Core Agent Daemon & HUD Server
+Requires=vision-verify.service
+After=vision-verify.service network-online.target vision-llm.service
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=vision
+Group=vision
+Environment=VISION_CONFIG_PATH=/usr/share/vision/model.toml
+Environment=VISION_DATA_DIR=/var/lib/vision
+ExecStart=/opt/vision/venv/bin/vision-daemon
+Restart=always
+RestartSec=2
+MemoryMax=512M
+TasksMax=128
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vision
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

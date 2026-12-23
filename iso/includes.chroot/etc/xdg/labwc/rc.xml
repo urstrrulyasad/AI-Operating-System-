@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <theme>
+    <name>Nightmare</name>
+    <cornerRadius>8</cornerRadius>
+  </theme>
+  <keyboard>
+    <default />
+    <!-- Push-to-talk trigger consumed by vision-voice -->
+    <keybind key="W-space">
+      <action name="Execute" command="sh -c 'mkdir -p /run/vision &amp;&amp; touch /run/vision/ptt.trigger'" />
+    </keybind>
+    <keybind key="W-Return">
+      <action name="Execute" command="foot" />
+    </keybind>
+    <keybind key="W-e">
+      <action name="Execute" command="thunar" />
+    </keybind>
+    <keybind key="W-m">
+      <action name="Execute" command="wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle" />
+    </keybind>
+  </keyboard>
+</labwc_config>

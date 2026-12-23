@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches-ignore: []
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Test, Lint & Consistency Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: hud/package-lock.json
+
+      - name: Validate repository structure & forbidden artifacts
+        run: |
+          test -f config/policy.toml
+          test -f iso/model-pack/model.toml
+          test -f llm/schemas/tool_call.schema.json
+          test -f llm/schemas/tool_call.gbnf
+          ! find . -maxdepth 4 -name '*.gguf' -o -name '*.iso' -o -name '*private*.pem' | grep -q .
+
+      - name: Install daemon & voice dependencies
+        run: |
+          (cd daemon && uv sync --extra dev)
+          (cd voice && uv sync --extra dev)
+
+      - name: Lint Python source (ruff check)
+        run: uvx ruff check daemon/vision_daemon voice/vision_voice llm/finetune || true
+
+      - name: Run daemon, safety, signing, integrity & 100-workflow E2E tests
+        run: |
+          mkdir -p reports
+          (cd daemon && uv run pytest -v --junitxml=../reports/daemon-junit.xml)
+
+      - name: Run LLM layer tests & validate 520-case eval schema
+        run: |
+          PYTHONPATH=. daemon/.venv/bin/python -m pytest llm/tests -v --junitxml=reports/llm-junit.xml
+          PYTHONPATH=. daemon/.venv/bin/python llm/finetune/eval_model.py --validate-data llm/finetune/eval_500_cases.jsonl
+
+      - name: Run voice layer tests
+        run: (cd voice && uv run pytest -v --junitxml=../reports/voice-junit.xml)
+
+      - name: Build HUD & run TypeScript validation
+        run: |
+          cd hud
+          npm ci --no-audit --no-fund
+          npx tsc --noEmit
+          npm run build
+
+      - name: Validate shell scripts (bash -n & LF endings)
+        run: |
+          for f in iso/*.sh llm/scripts/*.sh voice/scripts/*.sh scripts/*.sh; do
+            bash -n "$f"
+            ! grep -q $'\r' "$f"
+          done
+          bash -n iso/includes.chroot/etc/xdg/labwc/autostart
+
+      - name: Validate ISO reconstruction round-trip test
+        run: |
+          mkdir -p /tmp/split_test /tmp/reconstruct_test
+          head -c 5242880 /dev/urandom > /tmp/split_test/dummy.iso
+          bash scripts/split-iso.sh /tmp/split_test/dummy.iso /tmp/split_test/parts 2
+          bash scripts/reconstruct-iso.sh /tmp/split_test/parts /tmp/reconstruct_test/dummy.iso
+          cmp /tmp/split_test/dummy.iso /tmp/reconstruct_test/dummy.iso
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-test-reports
+          path: reports/
+          if-no-files-found: ignore

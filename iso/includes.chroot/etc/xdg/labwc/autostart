@@ -1,0 +1,24 @@
+#!/bin/sh
+# Vision OS Wayland (labwc) autostart — launches fullscreen HUD kiosk
+pipewire &
+wireplumber &
+sleep 1
+
+# Wait briefly for vision-daemon before opening kiosk window
+for i in $(seq 1 20); do
+  if curl -fsS http://127.0.0.1:8765/api/verify >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+chromium \
+  --app=http://127.0.0.1:8765 \
+  --start-fullscreen \
+  --no-first-run \
+  --no-proxy-server \
+  --disable-infobars \
+  --disable-session-crashed-bubble \
+  --disable-gpu-sandbox \
+  --ozone-platform-hint=auto \
+  --user-data-dir=/home/vision/.config/vision-hud &

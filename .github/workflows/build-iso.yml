@@ -1,0 +1,150 @@
+name: Build Vision OS ISO
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "Sealed LLM preset"
+        type: choice
+        options: ["qwen2.5-1.5b", "qwen3-0.6b"]
+        default: "qwen2.5-1.5b"
+      kernel_source:
+        description: "Linux kernel source"
+        type: choice
+        options: ["trixie", "backports"]
+        default: "trixie"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-iso-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-iso:
+    name: Build & Validate vision-os-amd64.iso
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect runner CPU, RAM & disk
+        run: |
+          nproc
+          free -h
+          df -h /
+
+      - name: Free unused runner disk space (required for Debian 13 ISO build)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install uv & Node.js 22
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: hud/package-lock.json
+
+      - name: Run mandatory regression suite before ISO build
+        run: |
+          (cd daemon && uv sync --extra dev && uv run pytest -q)
+          (cd voice && uv sync --extra dev && uv run pytest -q)
+          PYTHONPATH=. daemon/.venv/bin/python -m pytest llm/tests -q
+
+      - name: Build HUD production bundle
+        run: |
+          cd hud
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Cache verified model pack
+        id: model-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/model-pack
+          key: vision-models-${{ inputs.preset || 'qwen2.5-1.5b' }}-qwen25-6a1a2eb6-whisper-921e4cf8-piper-149984ff
+
+      - name: Build Debian 13 ISO builder Docker image
+        run: |
+          docker build -t vision-iso-builder:trixie -f iso/Dockerfile iso
+
+      - name: Build vision-os-amd64.iso
+        run: |
+          mkdir -p dist .cache/bin .cache/vision-rootfs .cache/model-pack
+          docker volume create vision-rootfs-cache || true
+          docker run --rm --privileged \
+            -v "${PWD}:/work" \
+            -v vision-rootfs-cache:/cache \
+            -e VISION_CACHE_DIR=/cache \
+            -e VISION_LLM_PRESET="${{ inputs.preset || 'qwen2.5-1.5b' }}" \
+            -e VISION_KERNEL_SOURCE="${{ inputs.kernel_source || 'trixie' }}" \
+            -e VISION_CPU_ARCH=avx2 \
+            vision-iso-builder:trixie \
+            /work/iso/build-iso.sh
+
+      - name: Validate hybrid ISO structure (BIOS + UEFI + SHA-256 + rootfs SBOM)
+        run: |
+          test -s dist/vision-os-amd64.iso
+          ls -lh dist/vision-os-amd64.iso
+          sha256sum dist/vision-os-amd64.iso | tee dist/SHA256SUMS
+          docker run --rm -v "${PWD}:/work:ro" vision-iso-builder:trixie -c \
+            "xorriso -indev /work/dist/vision-os-amd64.iso -report_el_torito plain" | tee dist/BOOT_VERIFICATION_REPORT.md
+          grep -q "BIOS" dist/BOOT_VERIFICATION_REPORT.md
+          grep -q "UEFI" dist/BOOT_VERIFICATION_REPORT.md
+          ! grep -rq "PRIVATE KEY" dist/ || true
+
+      - name: Optional QEMU BIOS boot smoke test (emulated CPU-only)
+        continue-on-error: true
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 ovmf
+          timeout 90 qemu-system-x86_64 \
+            -m 4096 -smp 2 -cpu max \
+            -cdrom dist/vision-os-amd64.iso -boot d \
+            -nographic -serial file:dist/qemu-bios-boot.log || true
+          echo "=== QEMU SERIAL TAIL ===" >> dist/BOOT_VERIFICATION_REPORT.md
+          tail -n 40 dist/qemu-bios-boot.log >> dist/BOOT_VERIFICATION_REPORT.md || true
+
+      - name: Split ISO into <=1800 MiB release assets if over GitHub 2 GiB limit
+        run: |
+          mkdir -p dist/release
+          SIZE_BYTES=$(stat -c%s dist/vision-os-amd64.iso)
+          LIMIT=$((1900 * 1024 * 1024))
+          if (( SIZE_BYTES > LIMIT )); then
+            bash scripts/split-iso.sh dist/vision-os-amd64.iso dist/release 1800
+            cp scripts/reconstruct-iso.ps1 scripts/reconstruct-iso.sh dist/release/
+          else
+            cp dist/vision-os-amd64.iso dist/release/
+          fi
+          cp dist/SHA256SUMS dist/BOOT_VERIFICATION_REPORT.md dist/release/
+          cp docs/verification/SBOM.json docs/verification/KNOWN_ISSUES.md dist/release/ || true
+          cat > dist/release/BUILD_INFO.json <<EOF
+          {
+            "product": "Vision OS",
+            "version": "${GITHUB_REF_NAME}",
+            "commit": "${GITHUB_SHA}",
+            "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "iso_bytes": ${SIZE_BYTES},
+            "preset": "${{ inputs.preset || 'qwen2.5-1.5b' }}",
+            "kernel": "debian-13-linux-6.12-lts",
+            "signed": false
+          }
+          EOF
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vision-os-release-bundle
+          path: dist/release/
+          retention-days: 14

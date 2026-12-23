@@ -1,0 +1,40 @@
+[project]
+name = "vision-daemon"
+version = "0.1.0"
+license = "MIT"
+description = "Vision OS core agent daemon, integrity verifier, safety gate, and CLI"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "httpx>=0.27.0",
+    "psutil>=6.0.0",
+    "pydantic>=2.9.0",
+    "jsonschema>=4.23.0",
+    "typer>=0.12.0",
+    "rich>=13.9.0",
+    "websockets>=13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+vision = "vision_daemon.cli:app"
+vision-daemon = "vision_daemon.main:run_server"
+vision-verify = "vision_daemon.integrity:cli_verify"
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["vision_daemon"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

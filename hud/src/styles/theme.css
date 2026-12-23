@@ -1,0 +1,110 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+[data-theme='vision-crimson'] {
+  --vision-bg: #08090d;
+  --vision-panel: rgba(16, 18, 26, 0.78);
+  --vision-border: rgba(255, 46, 67, 0.24);
+  --vision-accent: #ff2e43;
+  --vision-accent-soft: rgba(255, 46, 67, 0.16);
+  --vision-glow: 0 0 28px rgba(255, 46, 67, 0.42);
+  --vision-text: #f3f5fa;
+  --vision-muted: #8e96aa;
+}
+
+[data-theme='jarvis-cyan'] {
+  --vision-bg: #050a12;
+  --vision-panel: rgba(10, 22, 36, 0.78);
+  --vision-border: rgba(0, 229, 255, 0.26);
+  --vision-accent: #00e5ff;
+  --vision-accent-soft: rgba(0, 229, 255, 0.14);
+  --vision-glow: 0 0 28px rgba(0, 229, 255, 0.42);
+  --vision-text: #e8f7ff;
+  --vision-muted: #7ea3b8;
+}
+
+body {
+  background:
+    radial-gradient(circle at 50% 18%, var(--vision-accent-soft), transparent 46%),
+    var(--vision-bg);
+  color: var(--vision-text);
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+}
+
+.hud-panel {
+  background: var(--vision-panel);
+  border: 1px solid var(--vision-border);
+  backdrop-filter: blur(14px);
+}
+
+.hud-grid-bg {
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+  background-size: 36px 36px;
+}
+
+@keyframes spinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes spinReverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes pulseOrb {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 1;
+  }
+}
+
+.orb-spin {
+  animation: spinSlow 18s linear infinite;
+  transform-origin: center;
+}
+
+.orb-spin-fast {
+  animation: spinSlow 4s linear infinite;
+  transform-origin: center;
+}
+
+.orb-spin-rev {
+  animation: spinReverse 12s linear infinite;
+  transform-origin: center;
+}
+
+.orb-pulse {
+  animation: pulseOrb 2s ease-in-out infinite;
+  transform-origin: center;
+}
+
+/* Custom sleek scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--vision-border);
+  border-radius: 9999px;
+}

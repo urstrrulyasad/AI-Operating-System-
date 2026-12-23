@@ -1,0 +1,444 @@
+"""Vision OS FastAPI + WebSocket daemon & static HUD server.
+
+Security hardening:
+- Deliberately exposes NO endpoints to swap models, edit policy, or touch `/usr/share/vision/`.
+- Disables OpenAPI/Swagger docs when sealed (`integrity.enforce=True`).
+- Enforces strict `is_relative_to()` static traversal guard, WebSocket Origin validation,
+  optional `VISION_API_TOKEN` constant-time auth, body-size limits (1 MiB), sliding-window
+  rate limiting, CSP/security headers, and HTTP 423 Locked when sealed integrity fails.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import logging
+import os
+import time
+from collections import deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import __version__
+from .agent import VisionAgent
+from .config import VisionConfig, load_config
+from .integrity import IntegrityReport, verify_manifest
+from .llm_client import LlamaServerClient
+from .memory import VisionMemory
+from .pty_bridge import handle_terminal_ws
+from .safety import SafetyGate
+from .scheduler import VisionScheduler
+from .tools import build_default_registry
+from .tools.system import collect_system_stats
+
+logger = logging.getLogger("vision.daemon")
+
+MAX_BODY_BYTES = 1024 * 1024  # 1 MiB request cap
+RATE_LIMIT_PER_MIN = 60
+ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+
+
+class AskRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=4000)
+    session_id: str = Field(default="default", min_length=1, max_length=64)
+    source: str = Field(default="text", pattern=r"^(text|voice|cli)$")
+
+
+class ApprovalDecisionRequest(BaseModel):
+    approved: bool
+    session_id: str = Field(default="default", min_length=1, max_length=64)
+    source: str = Field(default="hud", pattern=r"^(hud|cli|voice)$")
+
+
+class VoiceEventRequest(BaseModel):
+    state: str = Field(..., max_length=32)
+    transcript: str | None = Field(default=None, max_length=2000)
+    message: str | None = Field(default=None, max_length=500)
+
+
+class ConnectionManager:
+    def __init__(self) -> None:
+        self._clients: dict[WebSocket, str] = {}
+
+    async def connect(self, ws: WebSocket, session_id: str = "default") -> None:
+        await ws.accept()
+        self._clients[ws] = session_id
+
+    def disconnect(self, ws: WebSocket) -> str | None:
+        return self._clients.pop(ws, None)
+
+    def has_clients(self) -> bool:
+        return bool(self._clients)
+
+    async def broadcast(self, event: dict[str, Any]) -> None:
+        dead: list[WebSocket] = []
+        for ws in list(self._clients):
+            try:
+                await ws.send_json(event)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._clients.pop(ws, None)
+
+
+def _allowed_origins(cfg: VisionConfig) -> set[str]:
+    origins = {
+        f"http://127.0.0.1:{cfg.hud.daemon_port}",
+        f"http://localhost:{cfg.hud.daemon_port}",
+    }
+    if not cfg.integrity.enforce:
+        origins.update({"http://127.0.0.1:5173", "http://localhost:5173"})
+    return origins
+
+
+def _origin_ok(origin: str | None, allowed: set[str]) -> bool:
+    if origin is None or origin == "":
+        return True  # Non-browser local CLI/service requests have no Origin header
+    return origin in allowed
+
+
+def create_app(
+    config: VisionConfig | None = None,
+    *,
+    llm_client: LlamaServerClient | None = None,
+    integrity_report: IntegrityReport | None = None,
+) -> FastAPI:
+    cfg = config or load_config()
+    integrity = integrity_report or verify_manifest(
+        Path(cfg.integrity.manifest_file),
+        enforce=cfg.integrity.enforce,
+    )
+    api_token = os.environ.get("VISION_API_TOKEN", "").strip()
+    allowed_origins = _allowed_origins(cfg)
+    rate_buckets: deque[float] = deque()
+
+    memory = VisionMemory(cfg.data_dir / "vision.db")
+    safety = SafetyGate(cfg.policy.file, confirm_timeout_seconds=cfg.policy.confirm_timeout_seconds)
+    registry = build_default_registry()
+    llm = llm_client or LlamaServerClient(cfg)
+    ws_manager = ConnectionManager()
+    voice_status: dict[str, Any] = {
+        "enabled": cfg.voice.enabled,
+        "state": "idle",
+        "wake_word": cfg.voice.wake_word,
+        "audio_available": True,
+        "muted": False,
+    }
+
+    async def _on_reminder(rem: dict[str, Any]) -> None:
+        await ws_manager.broadcast({"type": "reminder", "reminder": rem})
+
+    scheduler = VisionScheduler(memory, _on_reminder)
+    agent = VisionAgent(cfg, llm, registry, safety, memory, integrity, ws_manager.broadcast)
+
+    async def _telemetry_loop() -> None:
+        while True:
+            try:
+                if ws_manager.has_clients():
+                    await ws_manager.broadcast({"type": "telemetry", "stats": collect_system_stats()})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Telemetry tick failed: %s", exc)
+            await asyncio.sleep(2.0)
+
+    def _require_token_ok(supplied: str | None) -> bool:
+        if not api_token:
+            return True
+        return bool(supplied) and hmac.compare_digest(supplied, api_token)
+
+    def _integrity_locked() -> bool:
+        return not integrity.verified and integrity.enforced
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        memory.record_audit(
+            "daemon_start",
+            {
+                "version": __version__,
+                "model_id": cfg.model.id,
+                "integrity_verified": integrity.verified,
+                "integrity_mode": integrity.mode,
+                "db_recovered": memory.recovered_from_corruption,
+            },
+            decision="started" if integrity.verified else "integrity_failed",
+        )
+        scheduler.start()
+        tel_task = asyncio.create_task(_telemetry_loop(), name="vision-telemetry")
+        try:
+            yield
+        finally:
+            tel_task.cancel()
+            await scheduler.stop()
+
+    docs_enabled = not cfg.integrity.enforce
+    app = FastAPI(
+        title="Vision OS Daemon",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=sorted(allowed_origins),
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type", "X-Vision-Token"],
+    )
+
+    @app.middleware("http")
+    async def security_middleware(request: Request, call_next):
+        client_host = request.client.host if request.client else ""
+        if client_host and client_host not in ALLOWED_LOCAL_HOSTS:
+            return JSONResponse(status_code=403, content={"detail": "Localhost access only."})
+
+        origin = request.headers.get("origin")
+        if origin and not _origin_ok(origin, allowed_origins):
+            return JSONResponse(status_code=403, content={"detail": "Cross-origin request denied."})
+
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > MAX_BODY_BYTES:
+                    return JSONResponse(status_code=413, content={"detail": "Request body too large."})
+            except ValueError:
+                return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length."})
+
+        if api_token and request.url.path.startswith("/api/") and request.url.path not in {"/api/verify"}:
+            if not _require_token_ok(request.headers.get("x-vision-token")):
+                return JSONResponse(status_code=401, content={"detail": "Invalid or missing X-Vision-Token."})
+
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data:; object-src 'none';"
+        )
+        return response
+
+    app.state.vision_config = cfg
+    app.state.integrity = integrity
+    app.state.safety = safety
+    app.state.memory = memory
+    app.state.registry = registry
+    app.state.agent = agent
+    app.state.voice_status = voice_status
+
+    @app.get("/api/status")
+    async def api_status() -> dict[str, Any]:
+        llm_health = await llm.health()
+        audit_ok, audit_count = memory.verify_audit_chain()
+        return {
+            "version": __version__,
+            "model": {
+                "id": cfg.model.id,
+                "preset": cfg.model.preset,
+                "context_size": cfg.model.context_size,
+                "locked": True,
+                "online": bool(llm_health.get("online")),
+            },
+            "integrity": integrity.to_dict(),
+            "voice": voice_status,
+            "hud_theme": cfg.hud.theme,
+            "tools_count": len(registry.names()),
+            "audit_chain_valid": audit_ok,
+            "audit_entries": audit_count,
+            "stats": collect_system_stats(),
+        }
+
+    @app.get("/api/verify")
+    async def api_verify() -> dict[str, Any]:
+        return integrity.to_dict()
+
+    @app.get("/api/tools")
+    async def api_tools() -> dict[str, Any]:
+        return {"tools": registry.export_schemas()}
+
+    @app.get("/api/history")
+    async def api_history(session_id: str = "default", limit: int = 30) -> dict[str, Any]:
+        return {"messages": memory.get_history(session_id, limit=min(100, max(1, limit)))}
+
+    @app.get("/api/reminders")
+    async def api_reminders(status: str = "pending") -> dict[str, Any]:
+        return {"reminders": memory.list_reminders(status=status if status != "all" else None)}
+
+    @app.get("/api/audit")
+    async def api_audit(limit: int = 40) -> dict[str, Any]:
+        ok_chain, count = memory.verify_audit_chain()
+        return {
+            "chain_valid": ok_chain,
+            "total_entries": count,
+            "entries": memory.list_audit(limit=min(200, max(1, limit))),
+        }
+
+    @app.get("/api/approvals")
+    async def api_approvals(session_id: str | None = None) -> dict[str, Any]:
+        return {"pending": safety.list_pending(session_id=session_id)}
+
+    @app.post("/api/approvals/{approval_id}")
+    async def api_resolve_approval(approval_id: str, body: ApprovalDecisionRequest) -> dict[str, Any]:
+        if _integrity_locked():
+            raise HTTPException(status_code=423, detail="Sealed OS pack integrity check failed.")
+        if body.approved and body.source == "voice":
+            raise HTTPException(status_code=403, detail="Voice commands cannot approve confirm-tier actions.")
+        pending = safety.resolve_approval(
+            approval_id,
+            body.approved,
+            session_id=body.session_id,
+            source=body.source,
+        )
+        if not pending:
+            raise HTTPException(status_code=404, detail="Approval not found, expired, wrong session, or already resolved.")
+        return {"ok": True, "approval": pending.to_dict()}
+
+    @app.post("/api/ask")
+    async def api_ask(body: AskRequest) -> JSONResponse:
+        if _integrity_locked():
+            return JSONResponse(
+                status_code=423,
+                content={"ok": False, "integrity_failed": True, "reply": "Sealed OS pack integrity check failed."},
+            )
+        now = time.time()
+        while rate_buckets and now - rate_buckets[0] > 60.0:
+            rate_buckets.popleft()
+        if len(rate_buckets) >= RATE_LIMIT_PER_MIN:
+            return JSONResponse(status_code=429, content={"ok": False, "detail": "Rate limit exceeded."})
+        rate_buckets.append(now)
+
+        res = await agent.handle_prompt(body.text, session_id=body.session_id, source=body.source)
+        code = 423 if res.get("integrity_failed") else 200
+        return JSONResponse(status_code=code, content=res)
+
+    @app.post("/api/cancel")
+    async def api_cancel() -> dict[str, Any]:
+        agent.cancel()
+        return {"ok": True}
+
+    @app.post("/api/voice/event")
+    async def api_voice_event(body: VoiceEventRequest) -> dict[str, Any]:
+        voice_status["state"] = body.state
+        if body.state == "audio_unavailable":
+            voice_status["audio_available"] = False
+        await ws_manager.broadcast(
+            {"type": "voice_state", "state": body.state, "transcript": body.transcript, "message": body.message}
+        )
+        if body.state in {"listening", "thinking", "speaking", "idle"}:
+            await ws_manager.broadcast({"type": "state", "state": body.state})
+        return {"ok": True}
+
+    @app.websocket("/ws")
+    async def ws_endpoint(websocket: WebSocket) -> None:
+        if not _origin_ok(websocket.headers.get("origin"), allowed_origins):
+            await websocket.close(code=1008)
+            return
+        if api_token and not _require_token_ok(websocket.query_params.get("token")):
+            await websocket.close(code=1008)
+            return
+
+        session_id = websocket.query_params.get("session_id", "default")[:64]
+        await ws_manager.connect(websocket, session_id=session_id)
+        try:
+            await websocket.send_json(
+                {
+                    "type": "hello",
+                    "version": __version__,
+                    "session_id": session_id,
+                    "model_id": cfg.model.id,
+                    "locked": True,
+                    "integrity": integrity.to_dict(),
+                    "voice": voice_status,
+                    "hud_theme": cfg.hud.theme,
+                    "pending_approvals": safety.list_pending(session_id=session_id),
+                }
+            )
+            while True:
+                data = await websocket.receive_json()
+                mtype = data.get("type")
+                if mtype == "ask" and data.get("text"):
+                    if _integrity_locked():
+                        await websocket.send_json({"type": "integrity_alert", "report": integrity.to_dict()})
+                        continue
+                    asyncio.create_task(
+                        agent.handle_prompt(
+                            str(data["text"])[:4000],
+                            session_id=session_id,
+                            source=str(data.get("source", "text")),
+                        )
+                    )
+                elif mtype == "approval":
+                    if _integrity_locked():
+                        continue
+                    safety.resolve_approval(
+                        str(data.get("approval_id", "")),
+                        bool(data.get("approved", False)),
+                        session_id=session_id,
+                        source="hud",
+                    )
+                elif mtype == "cancel":
+                    agent.cancel()
+                elif mtype == "voice_mute":
+                    voice_status["muted"] = bool(data.get("muted", False))
+                    await ws_manager.broadcast(
+                        {"type": "voice_state", "state": "muted" if voice_status["muted"] else "idle", "muted": voice_status["muted"]}
+                    )
+        except WebSocketDisconnect:
+            ws_manager.disconnect(websocket)
+            safety.cancel_session_approvals(session_id)
+        except Exception:
+            ws_manager.disconnect(websocket)
+            safety.cancel_session_approvals(session_id)
+
+    @app.websocket("/ws/terminal")
+    async def ws_terminal(websocket: WebSocket) -> None:
+        if not _origin_ok(websocket.headers.get("origin"), allowed_origins):
+            await websocket.close(code=1008)
+            return
+        if api_token and not _require_token_ok(websocket.query_params.get("token")):
+            await websocket.close(code=1008)
+            return
+        if _integrity_locked():
+            await websocket.close(code=1008)
+            return
+        await handle_terminal_ws(websocket)
+
+    # Serve compiled React HUD bundle using strict `is_relative_to()` guard.
+    dist = cfg.hud_dist_dir
+    if dist.is_dir() and (dist / "index.html").is_file():
+        dist_resolved = dist.resolve()
+        assets = dist / "assets"
+        if assets.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets)), name="hud-assets")
+
+        @app.get("/{full_path:path}")
+        async def serve_hud(full_path: str) -> FileResponse:
+            lower = full_path.lstrip("/").lower()
+            if lower in {"docs", "redoc", "openapi.json"} or lower.startswith(("api/", "docs/", "redoc/")):
+                raise HTTPException(status_code=404, detail="Not found")
+            if full_path:
+                target = (dist_resolved / full_path).resolve()
+                if target.is_relative_to(dist_resolved) and target.is_file():
+                    return FileResponse(str(target))
+            return FileResponse(str(dist_resolved / "index.html"))
+
+    return app
+
+
+def run_server() -> None:
+    cfg = load_config()
+    uvicorn.run(
+        create_app(cfg),
+        host=cfg.hud.daemon_host,
+        port=cfg.hud.daemon_port,
+        log_level="info",
+    )

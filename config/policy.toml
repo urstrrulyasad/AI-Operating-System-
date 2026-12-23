@@ -1,0 +1,101 @@
+# Vision OS — Locked 3-Tier Safety Policy
+# Baked into /usr/share/vision/policy.toml (read-only SquashFS, root:root 0444).
+# Enforced inside vision-daemon in Python — the LLM CANNOT bypass or modify this file.
+
+[general]
+default_shell_tier = "confirm"
+confirm_timeout_seconds = 60
+max_command_length = 2048
+
+[immutable_paths]
+# Hard-blocked for ALL read-modify/write/delete/shell mutation attempts.
+prefixes = [
+    "/usr/share/vision",
+    "/etc/vision",
+    "/etc/systemd/system/vision-",
+    "/boot/efi",
+    "/boot/grub",
+    "/dev/sd",
+    "/dev/nvme",
+    "/dev/vd",
+    "/dev/loop",
+]
+
+[blocked_shell_patterns]
+# Regex patterns (case-insensitive) that are ALWAYS hard-denied.
+patterns = [
+    "\\brm\\s+-[a-zA-Z]*r[a-zA-Z]*f?[a-zA-Z]*\\s+/(?:\\s|$|\\*)",
+    "\\brm\\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\\s+/(?:\\s|$|\\*)",
+    "\\bmkfs(\\.[a-z0-9]+)?\\b",
+    "\\bdd\\b.*\\bof=/dev/",
+    "\\bshred\\b.*\\b/dev/",
+    "\\bparted\\b|\\bfdisk\\b|\\bgdisk\\b|\\bwipefs\\b",
+    "\\bchattr\\b.*(/usr/share/vision|/etc/vision)",
+    "\\bmount\\b.*(/usr/share/vision|/etc/vision)",
+    "\\bsystemctl\\s+(stop|disable|mask)\\s+vision-verify",
+    ":\\(\\)\\s*\\{\\s*:\\|:\\&\\s*\\};:",
+    "\\bcurl\\b.*\\|\\s*(sh|bash|zsh|python)",
+    "\\bwget\\b.*\\|\\s*(sh|bash|zsh|python)",
+    "\\bchmod\\s+-R\\s+777\\s+/(?:\\s|$)",
+]
+
+[safe_shell_prefixes]
+# Read-only commands allowed to auto-execute without confirmation modal.
+prefixes = [
+    "uname",
+    "uptime",
+    "free",
+    "df",
+    "lsblk",
+    "lscpu",
+    "whoami",
+    "id",
+    "hostname",
+    "date",
+    "cal",
+    "ps",
+    "ls",
+    "pwd",
+    "cat /proc/",
+    "cat /etc/os-release",
+    "ip addr",
+    "ip route",
+    "nmcli general",
+    "nmcli device status",
+    "nmcli connection show",
+    "systemctl status",
+    "journalctl -n",
+    "wpctl get-volume",
+    "sensors",
+]
+
+[tool_tiers]
+# Explicit default tier for every registered tool.
+system_stats = "safe"
+system_volume = "safe"
+system_brightness = "safe"
+network_status = "safe"
+network_toggle = "confirm"
+system_power = "confirm"
+file_list = "safe"
+file_search = "safe"
+file_read = "safe"
+file_write = "confirm"
+file_move = "confirm"
+file_copy = "safe"
+file_delete = "confirm"
+app_launch = "safe"
+window_list = "safe"
+window_control = "safe"
+shell_exec = "confirm"
+reminder_create = "safe"
+reminder_list = "safe"
+reminder_cancel = "safe"
+memory_save = "safe"
+memory_recall = "safe"
+memory_list = "safe"
+clipboard_read = "safe"
+clipboard_write = "safe"
+notify_send = "safe"
+integrity_status = "safe"
+audit_recent = "safe"

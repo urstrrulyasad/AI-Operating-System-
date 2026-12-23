@@ -1,0 +1,45 @@
+# Vision OS — Sealed Runtime Model Pack Descriptor
+# This file is baked into /usr/share/vision/model.toml (read-only SquashFS, root:root 0444)
+# and verified by SHA-256 against /usr/share/vision/manifest.sha256 at boot.
+
+[model]
+id = "vision-default-qwen2.5-1.5b-q4_k_m"
+preset = "qwen2.5-1.5b"
+file = "/usr/share/vision/model/vision-llm.gguf"
+backend = "llama-server"
+host = "127.0.0.1"
+port = 8081
+chat_template = "chatml"
+context_size = 4096
+kv_cache_type = "q8_0"
+threads_reserve = 1
+gpu_layers = 0
+temperature = 0.2
+max_tokens = 384
+grammar_mode = "json_schema"
+stop_tokens = ["<|im_end|>", "<|endoftext|>"]
+
+[voice]
+enabled = true
+wake_word = "hey vision"
+stt_model = "/usr/share/vision/voice/ggml-tiny.en.bin"
+tts_voice = "/usr/share/vision/voice/en_GB-alan-medium.onnx"
+tts_fallback = "espeak-ng"
+sample_rate = 16000
+vad_aggressiveness = 2
+push_to_talk_key = "Super+Space"
+barge_in = true
+
+[hud]
+theme = "vision-crimson"
+daemon_host = "127.0.0.1"
+daemon_port = 8765
+
+[policy]
+file = "/usr/share/vision/policy.toml"
+confirm_timeout_seconds = 60
+max_agent_steps = 5
+
+[integrity]
+manifest_file = "/usr/share/vision/manifest.sha256"
+enforce = true

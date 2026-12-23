@@ -1,0 +1,50 @@
+# Generated ISOs, build outputs, caches
+dist/
+*.iso
+*.iso.sha256
+*.iso.part-*
+.cache/
+reports/
+
+# Model binaries & voice weights (never commit to Git)
+iso/model-pack/*.gguf
+iso/model-pack/*.part
+iso/model-pack/voice/*.bin
+iso/model-pack/voice/*.onnx
+iso/model-pack/voice/*.part
+*.gguf
+
+# Compiled native binaries
+llama-server
+llama-cli
+whisper-cli
+
+# Secrets, private signing keys, SSH keys & env files
+*.key
+*.pem
+*private*.ed25519
+vision-signing-private*
+id_rsa*
+id_ed25519*
+.env
+.env.*
+!.env.example
+*.log
+
+# Python & Node environments
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+node_modules/
+hud/dist/
+
+# SQLite runtime state
+*.db
+*.db-wal
+*.db-shm
+*.bak
+
+# Local IDE configuration
+.vscode/
+.idea/

@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "VisionAgentEnvelope",
+  "description": "Strict single-turn output envelope for Vision OS tiny LLMs.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "name", "arguments"],
+      "properties": {
+        "type": { "const": "tool_call" },
+        "name": {
+          "type": "string",
+          "enum": [
+            "system_stats",
+            "system_volume",
+            "system_brightness",
+            "network_status",
+            "network_toggle",
+            "system_power",
+            "file_list",
+            "file_search",
+            "file_read",
+            "file_write",
+            "file_move",
+            "file_copy",
+            "file_delete",
+            "app_launch",
+            "window_list",
+            "window_control",
+            "shell_exec",
+            "reminder_create",
+            "reminder_list",
+            "reminder_cancel",
+            "memory_save",
+            "memory_recall",
+            "memory_list",
+            "clipboard_read",
+            "clipboard_write",
+            "notify_send",
+            "integrity_status",
+            "audit_recent"
+          ]
+        },
+        "arguments": {
+          "type": "object"
+        },
+        "thought": {
+          "type": "string",
+          "maxLength": 200
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "text"],
+      "properties": {
+        "type": { "const": "reply" },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1200
+        }
+      }
+    }
+  ]
+}

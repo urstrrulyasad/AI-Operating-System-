@@ -1,0 +1,58 @@
+name: Security Scans
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-and-shell-sast:
+    name: Bandit, pip-audit & ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Run Bandit SAST
+        run: uvx bandit -r daemon/vision_daemon voice/vision_voice -ll -f json -o bandit-report.json
+      - name: Run pip-audit on daemon & voice
+        run: |
+          (cd daemon && uv sync && uvx pip-audit --path .venv/lib/python*/site-packages)
+          (cd voice && uv sync && uvx pip-audit --path .venv/lib/python*/site-packages)
+      - name: Run ShellCheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning iso/*.sh llm/scripts/*.sh voice/scripts/*.sh scripts/*.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sast-reports
+          path: bandit-report.json
+          if-no-files-found: ignore
+
+  npm-and-secrets:
+    name: npm audit & Gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: hud/package-lock.json
+      - name: Run npm audit (high/critical gate)
+        run: (cd hud && npm audit --audit-level=high)
+      - name: Run Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,52 @@
+# Vision OS GBNF grammar for ultra-tiny custom fine-tuned LLMs (llama.cpp fallback)
+# Guarantees 100% syntactically valid {"type":"tool_call",...} or {"type":"reply",...}
+
+root ::= ws (tool-call | reply) ws
+
+tool-call ::= "{" ws "\"type\"" ws ":" ws "\"tool_call\"" ws "," ws "\"name\"" ws ":" ws tool-name ws "," ws "\"arguments\"" ws ":" ws object (ws "," ws "\"thought\"" ws ":" ws string)? ws "}"
+
+reply ::= "{" ws "\"type\"" ws ":" ws "\"reply\"" ws "," ws "\"text\"" ws ":" ws string ws "}"
+
+tool-name ::= "\"" (
+    "system_stats" |
+    "system_volume" |
+    "system_brightness" |
+    "network_status" |
+    "network_toggle" |
+    "system_power" |
+    "file_list" |
+    "file_search" |
+    "file_read" |
+    "file_write" |
+    "file_move" |
+    "file_copy" |
+    "file_delete" |
+    "app_launch" |
+    "window_list" |
+    "window_control" |
+    "shell_exec" |
+    "reminder_create" |
+    "reminder_list" |
+    "reminder_cancel" |
+    "memory_save" |
+    "memory_recall" |
+    "memory_list" |
+    "clipboard_read" |
+    "clipboard_write" |
+    "notify_send" |
+    "integrity_status" |
+    "audit_recent"
+) "\""
+
+value ::= object | array | string | number | ("true" | "false" | "null") ws
+
+object ::= "{" ws (string ":" ws value ("," ws string ":" ws value)*)? "}" ws
+array  ::= "[" ws (value ("," ws value)*)? "]" ws
+
+string ::= "\"" (
+    [^"\\\x7F\x00-\x1F] |
+    "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])
+)* "\"" ws
+
+number ::= ("-"? ([0-9] | [1-9] [0-9]*)) ("." [0-9]+)? ([eE] [-+]? [0-9]+)? ws
+ws ::= ([ \t\n] ws)?

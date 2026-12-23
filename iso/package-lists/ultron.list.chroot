@@ -1,0 +1,54 @@
+# Vision OS — Debian 13 (Trixie) Lean Package List (8 GB RAM CPU-Only Target)
+
+# Boot & Kernel (prebuilt signed Debian kernel — no custom kernel code)
+linux-image-amd64
+live-boot
+live-config
+live-config-systemd
+systemd-sysv
+firmware-linux-free
+sudo
+locales
+tzdata
+
+# Networking & Core CLI
+network-manager
+iproute2
+curl
+ca-certificates
+jq
+htop
+lm-sensors
+unzip
+
+# Audio (PipeWire stack + espeak-ng TTS fallback)
+pipewire
+pipewire-pulse
+pipewire-alsa
+wireplumber
+alsa-utils
+espeak-ng
+
+# Wayland Desktop (lightweight labwc compositor + kiosk HUD)
+labwc
+foot
+chromium
+thunar
+wlrctl
+wl-clipboard
+brightnessctl
+libnotify-bin
+dbus-x11
+xwayland
+mesa-utils
+fonts-jetbrains-mono
+fonts-dejavu-core
+plymouth
+plymouth-themes
+
+# Runtime libraries for llama-server, whisper.cpp & vision-daemon
+libopenblas0
+libgomp1
+python3
+python3-pip
+python3-venv

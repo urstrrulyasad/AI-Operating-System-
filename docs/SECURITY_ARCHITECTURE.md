@@ -1,0 +1,8 @@
+# Security Architecture
+
+- **Sealed OS Pack (`/usr/share/vision`):** Baked into read-only `zstd` SquashFS (`root:root`, dirs `0555`, files `0444`). Contains LLM weights, voice models, `model.toml`, `policy.toml`, `system.md`, `tool_call.schema.json`, `tool_call.gbnf`, and compiled HUD assets.
+- **No Runtime Model/Policy Replacement:** Zero swap/edit endpoints in CLI, HUD, or tool registry.
+- **Integrity Gate (`vision-verify.service`):** Verifies SHA-256 of every file in `/usr/share/vision` (rejects duplicates, invalid hex, absolute paths, `..` traversal, Unicode NFC collisions, symlinks via `O_NOFOLLOW`, POSIX hard links `st_nlink > 1`, and unexpected extra files). Supports **Ed25519 signature verification** when `manifest.pub.pem` / `manifest.sha256.sig` are present. Fails closed (`HTTP 423` / WS `1008`).
+- **3-Tier `SafetyGate`:** `safe` (auto-run), `confirm` (session-bound approval bound to canonical SHA-256 of args, 60s expiry, replay-protected, at-most-once execution, **voice approval prohibited**), `blocked` (hard-denied including immutable paths, symlink targets, shell chaining/escalation/obfuscation, unknown tools).
+- **API & WebSocket Hardening:** Loopback-only, `/docs` disabled when sealed, strict `Origin` check, `is_relative_to()` static guard, CSP/XFO/nosniff headers, `1 MiB` body cap (`413`), `60 req/min` rate limit (`429`), optional `VISION_API_TOKEN`.
+- **Honest Limit:** Unsigned SHA-256 manifests and file permissions do **not** defend against a compromised `root` account or offline disk modification. Production deployments requiring physical tamper resistance should combine **UEFI Secure Boot + Ed25519 manifest signing + `dm-verity` SquashFS**.
