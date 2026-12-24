@@ -10,30 +10,33 @@ permissions:
 
 jobs:
   publish:
-    name: Publish GitHub Release
+    name: Publish Single-ISO GitHub Release
     runs-on: ubuntu-latest
     if: ${{ github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.head_branch == 'main' || startsWith(github.event.workflow_run.head_branch, 'v')) }}
     permissions:
       contents: write
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download built ISO release bundle
+      - name: Download complete vision-os-amd64.iso artifact
         uses: actions/download-artifact@v4
         with:
-          name: vision-os-release-bundle
-          path: release-assets
+          name: vision-os-iso
+          path: release-iso
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Determine release channel & tag
+      - name: Verify single ISO exists & compute SHA-256 for release notes
         id: meta
         env:
           HEAD_REF: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
+          ISO="release-iso/vision-os-amd64.iso"
+          test -s "${ISO}"
+          SIZE_BYTES=$(stat -c%s "${ISO}")
+          SIZE_GIB=$(awk "BEGIN {printf \"%.2f\", ${SIZE_BYTES}/1073741824}")
+          SHA256=$(sha256sum "${ISO}" | awk '{print $1}')
+
           if [[ "${HEAD_REF}" == "main" ]]; then
             echo "tag=vision-dev" >> "$GITHUB_OUTPUT"
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
@@ -49,34 +52,40 @@ jobs:
               echo "prerelease=false" >> "$GITHUB_OUTPUT"
             fi
           fi
-          cat > release-assets/RELEASE_NOTES.md <<EOF
+
+          cat > /tmp/RELEASE_NOTES.md <<EOF
           # Vision OS — ${HEAD_REF}
 
-          - **Tagline:** Intelligence. Built In.
-          - **Commit:** \`${HEAD_SHA}\`
-          - **Built at:** $(date -u +%Y-%m-%dT%H:%M:%SZ)
-          - **Base:** Debian 13 (Trixie), Linux 6.12 LTS, CPU-only (8 GB RAM target)
-          - **Signing status:** Unsigned development build (unless \`SHA256SUMS.sig\` is attached)
+          **Intelligence. Built In.**
 
-          ## Reconstructing Split ISO Downloads
-          If the release contains \`vision-os-amd64.iso.part-*\` files (due to GitHub's 2 GiB per-asset limit):
-          - **Windows:** \`.\reconstruct-iso.ps1\`
-          - **Linux:** \`chmod +x reconstruct-iso.sh && ./reconstruct-iso.sh\`
+          - **File:** \`vision-os-amd64.iso\` (single complete bootable hybrid BIOS + UEFI ISO)
+          - **Size:** \`${SIZE_GIB} GiB\` (\`${SIZE_BYTES}\` bytes)
+          - **SHA-256:** \`${SHA256}\`
+          - **Commit:** \`${HEAD_SHA}\`
+          - **Built at:** \`$(date -u +%Y-%m-%dT%H:%M:%SZ)\`
+          - **Base:** Debian 13 (Trixie), Linux 6.12 LTS, CPU-only (8 GB RAM target)
+          - **Default sealed model:** \`Qwen3-0.6B-Q8_0\` (offline, immutable SquashFS)
+          - **Voice:** Offline \`whisper.cpp\` (\`tiny.en\`) + \`piper\` (\`en_GB-alan-medium\`)
+          - **Signing status:** Unsigned development build
+
+          ## Verify After Download
+          - **Windows (PowerShell):** \`Get-FileHash .\vision-os-amd64.iso -Algorithm SHA256\`
+          - **Linux:** \`sha256sum vision-os-amd64.iso\`
           EOF
 
-      - name: Publish rolling development pre-release (vision-dev)
+      - name: Publish rolling development pre-release (ONLY vision-os-amd64.iso)
         if: ${{ steps.meta.outputs.rolling == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete vision-dev --yes --cleanup-tag || true
-          gh release create vision-dev release-assets/* \
+          gh release create vision-dev release-iso/vision-os-amd64.iso \
             --title "${{ steps.meta.outputs.name }}" \
-            --notes-file release-assets/RELEASE_NOTES.md \
+            --notes-file /tmp/RELEASE_NOTES.md \
             --prerelease \
             --target "${{ github.event.workflow_run.head_sha }}"
 
-      - name: Publish immutable versioned release
+      - name: Publish immutable versioned release (ONLY vision-os-amd64.iso)
         if: ${{ steps.meta.outputs.rolling == 'false' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -85,7 +94,7 @@ jobs:
           if [[ "${{ steps.meta.outputs.prerelease }}" == "true" ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          gh release create "${{ steps.meta.outputs.tag }}" release-assets/* \
+          gh release create "${{ steps.meta.outputs.tag }}" release-iso/vision-os-amd64.iso \
             --title "${{ steps.meta.outputs.name }}" \
-            --notes-file release-assets/RELEASE_NOTES.md \
+            --notes-file /tmp/RELEASE_NOTES.md \
             ${PRERELEASE_FLAG}

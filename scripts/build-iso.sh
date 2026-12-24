@@ -4,7 +4,7 @@ set -euo pipefail
 # Builds the full bootable Vision OS hybrid BIOS+UEFI ISO on Linux via Docker.
 # Usage: ./scripts/build-iso.sh [qwen2.5-1.5b|qwen3-0.6b] [trixie|backports|deb] [avx2|sse42]
 
-PRESET="${1:-qwen2.5-1.5b}"
+PRESET="${1:-qwen3-0.6b}"
 KERNEL_SOURCE="${2:-trixie}"
 CPU_ARCH="${3:-avx2}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

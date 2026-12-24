@@ -11,5 +11,7 @@ Vision OS uses **two GitHub Releases channels** driven automatically by `.github
    - Tags containing `-` (alpha/beta/rc) are automatically marked **pre-release**.
    - Stable tags (`v1.0.0`) require all mandatory release gates (CI, security, QEMU boot, real LLM eval, signing when configured).
 
-## Splitting Large ISOs (> 2 GiB GitHub Limit)
-GitHub caps individual release assets at **2 GiB**. `build-iso.yml` automatically splits ISOs > 1,900 MiB into `vision-os-amd64.iso.part-001`, `.part-002`, etc., alongside `ISO_PARTS_MANIFEST.txt`, `PART_SHA256SUMS`, `SHA256SUMS`, `reconstruct-iso.ps1`, and `reconstruct-iso.sh`.
+## Single-ISO Release Package (< 2 GiB GitHub Limit)
+By defaulting to **`Qwen3-0.6B-Q8_0`** (`~610 MiB`), `xz`-compressed SquashFS + `xz`-compressed initramfs, and stripping non-runtime docs/man/non-English locales, `vision-os-amd64.iso` fits comfortably under GitHub's **2 GiB** per-asset limit (~`1.8–1.9 GiB`).
+
+The pipeline publishes **strictly ONLY `vision-os-amd64.iso`** as the release asset, with the SHA-256 checksum, commit SHA, build timestamp, kernel, model ID, and signing status embedded in the release notes. `build-iso.yml` enforces a hard gate failing the build if the ISO ever reaches `2 GiB`.

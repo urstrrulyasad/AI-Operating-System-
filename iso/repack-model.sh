@@ -73,10 +73,10 @@ chown -R root:root "${SEALED}"
 find "${SEALED}" -type d -exec chmod 0555 {} +
 find "${SEALED}" -type f -exec chmod 0444 {} +
 
-echo "[repack] Re-compressing filesystem.squashfs (zstd)..."
+echo "[repack] Re-compressing filesystem.squashfs (xz)..."
 rm -f "${CACHE_ROOTFS}/iso-tree/live/filesystem.squashfs"
 mksquashfs "${CACHE_ROOTFS}/chroot" "${CACHE_ROOTFS}/iso-tree/live/filesystem.squashfs" \
-  -comp zstd -Xcompression-level 6 -noappend
+  -comp xz -Xbcj x86 -b 1M -noappend
 
 echo "[repack] Wrapping hybrid BIOS+UEFI ISO..."
 mkdir -p "${DIST_DIR}"

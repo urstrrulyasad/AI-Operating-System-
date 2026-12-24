@@ -1,7 +1,7 @@
 # Builds the full bootable Vision OS hybrid BIOS+UEFI ISO inside Docker (Debian 13 Trixie).
 param(
     [ValidateSet('qwen2.5-1.5b', 'qwen3-0.6b')]
-    [string]$Preset = 'qwen2.5-1.5b',
+    [string]$Preset = 'qwen3-0.6b',
 
     [ValidateSet('trixie', 'backports', 'deb')]
     [string]$KernelSource = 'trixie',
