@@ -14,7 +14,7 @@ CACHE_ROOTFS="${CACHE_BASE}/vision-rootfs"
 DIST_DIR="${REPO_ROOT}/dist"
 ISO_NAME="vision-os-amd64.iso"
 
-PRESET="${VISION_LLM_PRESET:-qwen3-0.6b}"
+PRESET="${VISION_LLM_PRESET:-qwen2.5-1.5b}"
 KERNEL_SOURCE="${VISION_KERNEL_SOURCE:-trixie}"
 
 mkdir -p "${WORK_DIR}" "${CACHE_ROOTFS}" "${DIST_DIR}"
@@ -65,9 +65,8 @@ lb config \
   --architecture amd64 \
   --binary-images iso-hybrid \
   --bootloaders "syslinux,grub-efi" \
-  --compression xz \
   --archive-areas "main contrib non-free-firmware" \
-  --debian-installer none \
+  --debian-installer false \
   --iso-application "Vision OS" \
   --iso-volume "VISION_OS" \
   --bootappend-live "boot=live components quiet splash locales=en_US.UTF-8 username=vision hostname=vision-os"
@@ -160,19 +159,10 @@ chown vision:vision /home/vision/.bash_profile
 
 # Enable Vision systemd units
 systemctl enable NetworkManager vision-verify vision-llm vision-daemon vision-voice
-
-# Slim rootfs cleanly to fit single unsplit ISO comfortably under GitHub's 2 GiB asset limit
-rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/lintian/* /var/cache/apt/archives/*.deb /var/lib/apt/lists/*
-find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' -exec rm -rf {} + 2>/dev/null || true
-if [ -f /etc/initramfs-tools/initramfs.conf ] && command -v update-initramfs >/dev/null 2>&1; then
-  sed -i 's/^COMPRESS=.*/COMPRESS=xz/' /etc/initramfs-tools/initramfs.conf
-  grep -q '^COMPRESS=xz' /etc/initramfs-tools/initramfs.conf || echo 'COMPRESS=xz' >> /etc/initramfs-tools/initramfs.conf
-  update-initramfs -u -k all || true
-fi
 HOOK
 chmod 0755 config/hooks/live/0100-vision-setup.hook.chroot
 
-echo "[build-iso] Step 5/6: Building Debian 13 live ISO (xz SquashFS)..."
+echo "[build-iso] Step 5/6: Building Debian 13 live ISO..."
 lb build
 
 echo "[build-iso] Step 6/6: Caching chroot & saving ISO..."
@@ -183,5 +173,4 @@ rm -rf "${CACHE_ROOTFS}/iso-tree/"*
 cp -a binary/. "${CACHE_ROOTFS}/iso-tree/"
 cp live-image-amd64.hybrid.iso "${DIST_DIR}/${ISO_NAME}"
 sha256sum "${DIST_DIR}/${ISO_NAME}" > "${DIST_DIR}/${ISO_NAME}.sha256"
-SIZE_BYTES="$(stat -c%s "${DIST_DIR}/${ISO_NAME}")"
-echo "[build-iso] DONE -> ${DIST_DIR}/${ISO_NAME} (${SIZE_BYTES} bytes)"
+echo "[build-iso] DONE -> ${DIST_DIR}/${ISO_NAME}"

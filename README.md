@@ -47,12 +47,19 @@ flowchart TD
 - **Minimum Exploratory:** Dual-core `x86_64` (SSE4.2), 4 GB RAM (`qwen3-0.6b` preset).
 - See [docs/HARDWARE_REQUIREMENTS.md](docs/HARDWARE_REQUIREMENTS.md).
 
-## Download ISO
-Download the single complete bootable **`vision-os-amd64.iso`** directly from **[GitHub Releases](https://github.com/urstrrulyasad/AI-Operating-System-/releases)** (`vision-dev` rolling pre-release on `main`, or versioned `v*` tags).
+## Download ISO & Reconstruction
+Download builds from **[GitHub Releases](https://github.com/urstrrulyasad/AI-Operating-System-/releases)** (`vision-dev` rolling pre-release on `main`, or versioned `v*` tags).
 
-Verify after download:
-- **Windows (PowerShell):** `Get-FileHash .\vision-os-amd64.iso -Algorithm SHA256`
-- **Linux:** `sha256sum vision-os-amd64.iso`
+Because Vision OS ISOs (~2.63 GB) exceed GitHub's 2 GiB per-asset limit, releases automatically split into `vision-os-amd64.iso.part-*` with SHA-256 verification scripts:
+
+- **Windows (PowerShell):**
+  ```powershell
+  .\reconstruct-iso.ps1
+  ```
+- **Linux:**
+  ```bash
+  chmod +x reconstruct-iso.sh && ./reconstruct-iso.sh
+  ```
 
 ## Build from Source
 

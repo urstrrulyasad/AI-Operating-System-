@@ -12,7 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 OUT_DIR="${REPO_ROOT}/iso/model-pack"
 OUT_FILE="${OUT_DIR}/vision-llm.gguf"
-PRESET="${VISION_LLM_PRESET:-qwen3-0.6b}"
+PRESET="${VISION_LLM_PRESET:-qwen2.5-1.5b}"
 
 mkdir -p "${OUT_DIR}"
 
