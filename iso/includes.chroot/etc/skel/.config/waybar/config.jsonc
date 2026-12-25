@@ -125,9 +125,12 @@
     "network": {
       "format-wifi": "Wi-Fi {signalStrength}%",
       "format-ethernet": "ETH",
-      "format-disconnected": "Offline",
-      "tooltip-format": "{ifname}: {ipaddr}",
-      "on-click": "/usr/local/bin/vision-control-center --page network"
+      "format-disconnected": "Offline · Wi-Fi",
+      "format-disabled": "Wi-Fi off",
+      "tooltip-format": "{ifname}: {ipaddr} • Click to manage Wi-Fi",
+      "tooltip-format-disconnected": "Click to find available Wi-Fi networks",
+      "on-click": "/usr/local/bin/vision-network",
+      "on-click-right": "/usr/local/bin/vision-control-center --page network"
     },
     "battery": {
       "states": {

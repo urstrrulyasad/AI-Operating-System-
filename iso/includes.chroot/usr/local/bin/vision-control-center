@@ -499,18 +499,9 @@ def main() -> int:
     wifi_radio = run_out(["nmcli", "radio", "wifi"]) if shutil.which("nmcli") else "unknown"
     c, net_lbl = make_card("Connection Status", f"State: {net_state}  •  Wi-Fi Radio: {wifi_radio}")
 
-    def set_wifi(state: str) -> None:
-        run_out(["nmcli", "radio", "wifi", state])
-        cur = run_out(["nmcli", "-t", "-f", "STATE", "general"])
-        rad = run_out(["nmcli", "radio", "wifi"])
-        assert net_lbl is not None
-        net_lbl.set_text(f"State: {cur}  •  Wi-Fi Radio: {rad}")
-        status_label.set_text(f"Wi-Fi radio turned {state}.")
-
     add_btn_row(c, [
-        ("Network Connections", lambda *_: launch(["nm-connection-editor"]), True),
-        ("Wi-Fi On", lambda *_: set_wifi("on"), False),
-        ("Wi-Fi Off", lambda *_: set_wifi("off"), False),
+        ("Available Wi-Fi Networks", lambda *_: launch(["/usr/local/bin/vision-network"]), True),
+        ("Advanced Connections", lambda *_: launch(["nm-connection-editor"]), False),
     ])
     p_net.pack_start(c, False, False, 0)
 

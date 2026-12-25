@@ -171,7 +171,8 @@ cp -f /usr/share/applications/install-vision-os.desktop /home/vision/Desktop/
 chmod 0755 /home/vision/Desktop/install-vision-os.desktop
 chown -R vision:vision /home/vision
 [ -f /etc/xdg/labwc/autostart ] && chmod 0755 /etc/xdg/labwc/autostart
-chmod 0755 /usr/local/lib/vision/launch-hud.sh /usr/local/lib/vision/post-install.sh /usr/local/lib/vision/auto-driver-setup.sh /usr/local/lib/vision/install-app-with-retry.sh /usr/local/bin/vision-installer /usr/local/bin/vision-welcome /usr/local/bin/vision-toggle-motion /usr/local/bin/vision-control-center /usr/local/bin/vision-store /usr/local/bin/vision-app-diag /usr/local/bin/vision-learning-center
+chmod 0755 /usr/local/lib/vision/launch-hud.sh /usr/local/lib/vision/post-install.sh /usr/local/lib/vision/auto-driver-setup.sh /usr/local/lib/vision/install-app-with-retry.sh /usr/local/bin/vision-installer /usr/local/bin/vision-welcome /usr/local/bin/vision-toggle-motion /usr/local/bin/vision-control-center /usr/local/bin/vision-store /usr/local/bin/vision-app-diag /usr/local/bin/vision-learning-center /usr/local/bin/vision-network
+/usr/bin/python3 /usr/local/bin/vision-network --check-dependencies
 
 # Install Sublime Text as default text editor (official GPG-signed APT repo, TLS verified; mousepad stays fallback)
 if curl -fsSL --max-time 15 https://download.sublimetext.com/sublimehq-pub.gpg -o /tmp/sublimehq-pub.gpg 2>/dev/null; then
@@ -274,6 +275,8 @@ echo "[build-iso] Step 5/6: Building Debian 13 live ISO..."
 lb build
 
 echo "[build-iso] Step 6/6: Caching chroot & saving ISO..."
+python3 "${REPO_ROOT}/iso/scripts/generate_rootfs_sbom.py" \
+  --rootfs chroot --hud-lock "${REPO_ROOT}/hud/package-lock.json" --output "${DIST_DIR}/SBOM.json"
 rm -rf "${CACHE_ROOTFS}/chroot"
 cp -a chroot "${CACHE_ROOTFS}/chroot"
 mkdir -p "${CACHE_ROOTFS}/iso-tree"

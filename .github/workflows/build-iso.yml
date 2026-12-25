@@ -103,6 +103,20 @@ jobs:
             "xorriso -indev /work/dist/vision-os-amd64.iso -report_el_torito plain" | tee dist/BOOT_VERIFICATION_REPORT.md
           grep -q "BIOS" dist/BOOT_VERIFICATION_REPORT.md
           grep -q "UEFI" dist/BOOT_VERIFICATION_REPORT.md
+          test -s dist/SBOM.json
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+          bom = json.loads(Path("dist/SBOM.json").read_text())
+          installed = {c["name"] for c in bom["components"]
+                       if any(p["name"] == "vision:inventory" and p["value"] == "installed-debian"
+                              for p in c.get("properties", []))}
+          required = {"network-manager", "nm-connection-editor", "gir1.2-nm-1.0",
+                      "firmware-iwlwifi", "firmware-realtek", "firmware-atheros",
+                      "firmware-brcm80211", "firmware-mediatek", "firmware-libertas"}
+          if not required <= installed:
+              raise SystemExit(f"ISO missing Wi-Fi dependencies: {required - installed}")
+          PYTHON
           ! grep -rq "PRIVATE KEY" dist/ || true
 
       - name: Optional QEMU BIOS boot smoke test (emulated CPU-only)
@@ -128,7 +142,7 @@ jobs:
             cp dist/vision-os-amd64.iso dist/release/
           fi
           cp dist/SHA256SUMS dist/BOOT_VERIFICATION_REPORT.md dist/release/
-          cp docs/verification/SBOM.json docs/verification/KNOWN_ISSUES.md dist/release/ || true
+          cp dist/SBOM.json docs/verification/KNOWN_ISSUES.md dist/release/
           cat > dist/release/BUILD_INFO.json <<EOF
           {
             "product": "Vision OS",
