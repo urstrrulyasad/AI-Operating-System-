@@ -120,8 +120,19 @@ chown -R vision:vision /var/lib/vision
 
 # Install daemon & voice into /opt/vision/venv
 python3 -m venv /opt/vision/venv
+# Debian 13 amd64 uses CPython 3.13. Verify the pinned upstream wheel before
+# installing its native code and acoustic assets into the image.
+KWS_WHEEL_DIR="$(mktemp -d)"
+/opt/vision/venv/bin/pip download --no-deps --only-binary=:all: --dest "$KWS_WHEEL_DIR" 'pocketsphinx==5.1.1'
+KWS_WHEEL="pocketsphinx-5.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl"
+printf '%s  %s\n' '38ff34e47b35f0caa1b58939806c4ab86c234a13536299c8c929a3cb45761941' "$KWS_WHEEL" | (cd "$KWS_WHEEL_DIR" && sha256sum -c -)
+/opt/vision/venv/bin/pip install --no-cache-dir "$KWS_WHEEL_DIR/$KWS_WHEEL"
+rm -rf "$KWS_WHEEL_DIR"
 /opt/vision/venv/bin/pip install --no-cache-dir /opt/vision-src/daemon /opt/vision-src/voice
 /opt/vision/venv/bin/pip install --no-cache-dir "piper-tts>=1.2.0" || echo "[vision-setup] WARNING: piper-tts unavailable for Python 3.13; espeak-ng fallback active."
+# Stage and exercise the offline keyword model before the manifest is generated.
+# Use only the packaged, version-pinned local assets (no runtime downloads).
+/opt/vision/venv/bin/python -m vision_voice.keyword_spotter
 rm -rf /opt/vision-src
 
 # Generate SHA-256 manifest covering ALL files in /usr/share/vision (including HUD bundle)

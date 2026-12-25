@@ -31,9 +31,10 @@ from .audio_io import (
     get_source_state,
     pipewire_socket_available,
     probe_audio,
-    record_clip,
+    prepare_pcm_clip,
     select_best_microphone,
 )
+from .keyword_spotter import WakeFilter, SEALED_MODELS
 from .prefs import load_voice_prefs, redact_log_text, save_voice_prefs, write_voice_status
 from .stt import WhisperSTT
 from .tts import PiperTTS
@@ -185,13 +186,16 @@ def _daemon_reachable(daemon_url: str) -> bool:
         return False
 
 
-def _voice_paused(daemon_url: str) -> bool:
+def _voice_paused(daemon_url: str, client: httpx.Client | None = None) -> bool:
     """A failed or malformed privacy-control request means no capture."""
     try:
-        with httpx.Client(timeout=1.0, trust_env=False) as client:
+        if client is None:
+            with httpx.Client(timeout=1.0, trust_env=False) as temporary:
+                response = temporary.get(f"{daemon_url}/api/voice/control")
+        else:
             response = client.get(f"{daemon_url}/api/voice/control")
-            response.raise_for_status()
-            return response.json().get("muted") is not False
+        response.raise_for_status()
+        return response.json().get("muted") is not False
     except Exception:
         return True
 
@@ -255,6 +259,10 @@ def main() -> int:
     last_spoken_end = 0.0
     last_privacy_check = -10.0
     privacy_paused = True
+    privacy_client = httpx.Client(timeout=1.0, trust_env=False)
+    wake_filter = WakeFilter(sample_rate, sealed_models=SEALED_MODELS if DEFAULT_CONFIG.exists() else None)
+    last_hud_event: tuple | None = None
+    last_hud_event_time = 0.0
 
     diag: dict[str, object] = {
         "state": VoiceState.INITIALIZING.value,
@@ -272,6 +280,12 @@ def main() -> int:
         "audio_quality": "Not tested",
         "last_stt_outcome": "Waiting for speech",
         "last_stt_ms": None,
+        "wake_mode": "battery_saver",
+        "wake_engine": "Initializing",
+        "keyword_rejections": 0,
+        "keyword_candidates": 0,
+        "whisper_runs": 0,
+        "wake_filter_warning": "",
         "last_wake_at": "",
         "last_transcript": "",
         "last_result": "",
@@ -281,6 +295,7 @@ def main() -> int:
     }
 
     def set_state(st: VoiceState, *, transcript: str | None = None, message: str | None = None) -> None:
+        nonlocal last_hud_event, last_hud_event_time
         diag["state"] = st.value
         diag["readiness"] = _compute_readiness(
             st, bool(diag["pipewire_ok"]), bool(diag["daemon_ok"]), bool(diag["whisper_ok"])
@@ -289,6 +304,8 @@ def main() -> int:
         if overloaded:
             diag["readiness"] = "amber"
             message = "Microphone input is overloaded. Lower input gain or select a different microphone."
+        elif st == VoiceState.LISTENING_FOR_WAKE_WORD and diag["wake_filter_warning"]:
+            message = str(diag["wake_filter_warning"])
         diag["rss_mb"] = _rss_mb()
         write_voice_status(diag)
         hud_st = "mic_overloaded" if overloaded else _STATE_TO_HUD.get(st, "idle")
@@ -296,7 +313,13 @@ def main() -> int:
                      and bool(diag["daemon_ok"]) and not bool(diag["mic_muted"])
                      and st not in {VoiceState.AUDIO_UNAVAILABLE, VoiceState.INITIALIZING, VoiceState.RECOVERING,
                                     VoiceState.DISABLED, VoiceState.MICROPHONE_MUTED})
-        _post_event(daemon_url, hud_st, transcript=transcript, message=message, audio_available=available)
+        event_key = (hud_st, transcript, message, available)
+        now = time.monotonic()
+        # Keep local diagnostics fresh, but avoid an HTTP event and UI repaint
+        # for every quiet wake scan. Periodic heartbeat handles daemon restarts.
+        if event_key != last_hud_event or now - last_hud_event_time >= 15:
+            _post_event(daemon_url, hud_st, transcript=transcript, message=message, audio_available=available)
+            last_hud_event, last_hud_event_time = event_key, now
 
     set_state(VoiceState.INITIALIZING, message="Initializing voice subsystem...")
 
@@ -319,27 +342,50 @@ def main() -> int:
         nonlocal last_privacy_check, privacy_paused
         now = time.monotonic()
         if force or now - last_privacy_check >= 0.5:
-            privacy_paused = (_voice_paused(daemon_url) or not desktop_session_active()
+            privacy_paused = (_voice_paused(daemon_url, privacy_client) or not desktop_session_active()
                               or not load_voice_prefs().get("enabled", True))
             last_privacy_check = time.monotonic()
         return stop_requested or privacy_paused
 
-    def capture(seconds: float, target: str | None, threshold: float):
+    def capture_pcm(seconds: float, target: str | None, threshold: float, *, wake_scan: bool = False) -> bytes:
         nonlocal stream
         if paused():
             close_stream()
-            return None, b""
+            return b""
         if stream is None or stream.closed or stream.target != target:
             close_stream()
             stream = PCMStream(caps, sample_rate, target)
-        wav, raw = record_clip(seconds, caps, sample_rate=sample_rate, target=target,
-                               stream=stream, threshold=threshold, cancelled=paused)
+
+        def cancelled() -> bool:
+            # Do not delay PTT until a long idle scan finishes, and never turn
+            # its preceding ambient audio into an authorized command.
+            return paused() or (wake_scan and any(p.is_file() for p in _ptt_trigger_paths()))
+
+        raw = stream.utterance(seconds, threshold, cancelled=cancelled,
+                               quiet_observer=noise_floor.update if wake_scan else None)
         if paused():
             close_stream()
-            if wav:
-                wav.unlink(missing_ok=True)
-            return None, b""
-        return wav, raw
+            return b""
+        return raw
+
+    def capture(seconds: float, target: str | None, threshold: float):
+        return prepare_pcm_clip(capture_pcm(seconds, target, threshold), sample_rate)
+
+    def wake_candidate(raw: bytes, prefs: dict) -> bool:
+        mode = str(prefs.get("wake_mode", "battery_saver"))
+        diag["wake_mode"] = mode
+        matched = wake_filter.should_transcribe(
+            raw, wake_word, bool(prefs.get("allow_short_wake", True)),
+            str(prefs.get("wake_sensitivity", "normal")), mode,
+        )
+        diag["wake_engine"] = wake_filter.engine
+        diag["wake_filter_warning"] = wake_filter.warning
+        diag["keyword_candidates"] = wake_filter.candidates
+        diag["keyword_rejections"] = wake_filter.rejections
+        if raw and not matched:
+            diag["last_stt_outcome"] = "No wake keyword; Whisper not started"
+            diag["last_stt_ms"] = None
+        return matched
 
     def recognize(wav: Path, raw_pcm: bytes) -> tuple[str, int]:
         """Do not misinterpret saturated input as a command; retain only safe diagnostics."""
@@ -358,6 +404,7 @@ def main() -> int:
             diag["last_stt_ms"] = None
             set_state(VoiceState.TRANSCRIBING)
             started = time.monotonic()
+            diag["whisper_runs"] += 1
             try:
                 transcript = strip_whisper_noise(stt.transcribe(wav))
             except Exception:
@@ -481,9 +528,34 @@ def main() -> int:
                     set_state(VoiceState.LISTENING_FOR_COMMAND, message="Push-to-talk listening...")
                     wav, raw_pcm = capture(6.0, mic_target, max(0.0005, user_sens * 0.6))
                 else:
+                    wake_candidate(b"", prefs)  # initialize/reconfigure only, no recognition
                     if diag["state"] != VoiceState.LISTENING_FOR_WAKE_WORD.value:
                         set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
-                    wav, raw_pcm = capture(3.0, mic_target, eff_threshold)
+                    # Keep the microphone stream open. In quiet rooms this scan
+                    # sleeps on the PCM condition instead of repeatedly opening it.
+                    raw_pcm = capture_pcm(6.0, mic_target, eff_threshold, wake_scan=True)
+                    if raw_pcm:
+                        quality = pcm_quality(raw_pcm)
+                        diag["last_rms"] = round(quality.rms, 5)
+                        diag["last_clipped_percent"] = round(quality.clipped_fraction * 100, 1)
+                        diag["audio_quality"] = "Overloaded" if quality.overloaded else "Signal captured"
+                        if quality.overloaded:
+                            diag["last_stt_outcome"] = "Skipped: overloaded microphone"
+                            diag["last_stt_ms"] = None
+                            diag["last_error"] = "Microphone signal overloaded; reduce input gain or change microphone."
+                            set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
+                            continue
+                        if paused(force=True):
+                            close_stream()
+                            continue
+                        if not wake_candidate(raw_pcm, prefs):
+                            diag["last_error"] = ""
+                            set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
+                            continue
+                        if paused(force=True):
+                            close_stream()
+                            continue
+                    wav, raw_pcm = prepare_pcm_clip(raw_pcm, sample_rate)
 
                 if not wav:
                     # A quiet room is normal, not a crashed microphone.
@@ -638,6 +710,7 @@ def main() -> int:
                 backoff_sec = min(15.0, backoff_sec * 1.5)
     finally:
         close_stream()
+        privacy_client.close()
         set_state(VoiceState.DISABLED)
         try:
             lock_fh.close()

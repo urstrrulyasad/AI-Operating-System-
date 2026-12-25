@@ -242,6 +242,7 @@ DEFAULT_VOICE_PREFS: dict[str, object] = {
     "selected_mic": "",
     "selected_speaker": "",
     "mic_sensitivity": 0.0015,
+    "wake_mode": "battery_saver",
     "wake_sensitivity": "normal",
 }
 
@@ -265,6 +266,8 @@ def load_voice_prefs() -> dict[str, object]:
                 prefs["mic_sensitivity"] = max(0.0005, min(0.05, float(raw.get("mic_sensitivity", 0.0015))))
             except (TypeError, ValueError):
                 pass
+            wake_mode = str(raw.get("wake_mode", "battery_saver")).lower()
+            prefs["wake_mode"] = wake_mode if wake_mode in {"battery_saver", "compatibility"} else "battery_saver"
             ws = str(raw.get("wake_sensitivity", "normal")).lower()
             prefs["wake_sensitivity"] = ws if ws in {"high", "normal", "strict"} else "normal"
     except Exception:
@@ -346,12 +349,15 @@ def format_voice_diag_summary(st: dict[str, object]) -> str:
         f"Whisper STT: {'OK' if st.get('whisper_ok') else 'MISSING'}  •  Piper TTS: {'OK' if st.get('piper_ok') else 'FALLBACK'}  •  espeak-ng: {'OK' if st.get('espeak_ok') else 'MISSING'}",
         f"Mic: {st.get('selected_mic', 'auto')}  •  Muted: {'YES' if st.get('mic_muted') else 'NO'}  •  Level RMS: {st.get('last_rms', 0)}",
         f"Input quality: {st.get('audio_quality', 'Not tested')}  •  Clipping: {st.get('last_clipped_percent', 0)}%",
+        f"Wake engine: {st.get('wake_engine', 'Initializing')}  •  Filter rejected: {st.get('keyword_rejections', 0)}  •  Whisper runs: {st.get('whisper_runs', 0)}",
         f"Recognition: {st.get('last_stt_outcome', 'Not tested')}  •  STT: {st.get('last_stt_ms') if st.get('last_stt_ms') is not None else '-'} ms",
         f"Last wake: {st.get('last_wake_at') or '-'}  •  RAM: {st.get('rss_mb', 0)} MB",
         f"Diagnostic age: {st.get('status_age_seconds', '?')}s",
         f"Last transcript: {st.get('last_transcript') or '-'}",
         f"Last error: {st.get('last_error') or 'None'}",
     ]
+    if st.get("wake_filter_warning"):
+        lines.append(str(st["wake_filter_warning"]))
     return "\n".join(lines)
 
 
@@ -602,6 +608,11 @@ def main() -> int:
     wsens_combo.append("strict", "Wake: Strict (Low False Trigger)")
     wsens_combo.set_active_id(str(vprefs["wake_sensitivity"]))
 
+    wake_mode_combo = Gtk.ComboBoxText()
+    wake_mode_combo.append("battery_saver", "Battery saver · offline keyword filter")
+    wake_mode_combo.append("compatibility", "Compatibility · Whisper wake recognition")
+    wake_mode_combo.set_active_id(str(vprefs["wake_mode"]))
+
     mic_combo = Gtk.ComboBoxText()
     mic_combo.append("", "Auto-select physical microphone")
     for dev_name, dev_desc in list_physical_audio_devices("source"):
@@ -639,6 +650,7 @@ def main() -> int:
             "selected_mic": mic_combo.get_active_id() or "",
             "selected_speaker": spk_combo.get_active_id() or "",
             "mic_sensitivity": round(sens_scale.get_value(), 4),
+            "wake_mode": wake_mode_combo.get_active_id() or "battery_saver",
             "wake_sensitivity": wsens_combo.get_active_id() or "normal",
         })
         voice_lbl.set_text(format_voice_diag_summary(read_voice_runtime_status()))
@@ -650,6 +662,7 @@ def main() -> int:
         (cb_short_wake, "toggled"),
         (voice_combo, "changed"),
         (wsens_combo, "changed"),
+        (wake_mode_combo, "changed"),
         (mic_combo, "changed"),
         (spk_combo, "changed"),
         (sens_scale, "value-changed"),
@@ -678,6 +691,7 @@ def main() -> int:
         cb_short_wake.set_active(True)
         voice_combo.set_active_id("male")
         wsens_combo.set_active_id("normal")
+        wake_mode_combo.set_active_id("battery_saver")
         mic_combo.set_active_id("")
         spk_combo.set_active_id("")
         sens_scale.set_value(0.0015)
@@ -688,6 +702,12 @@ def main() -> int:
     c_voice.pack_start(cb_voice_en, False, False, 0)
     c_voice.pack_start(cb_wake_en, False, False, 0)
     c_voice.pack_start(cb_short_wake, False, False, 0)
+    c_voice.pack_start(wake_mode_combo, False, False, 0)
+    mode_help = Gtk.Label(label="Battery saver keeps the mic open and uses Whisper only for possible wake phrases or commands. Use Compatibility if a wake phrase is missed.")
+    mode_help.set_line_wrap(True)
+    mode_help.set_xalign(0.0)
+    mode_help.get_style_context().add_class("card-detail")
+    c_voice.pack_start(mode_help, False, False, 0)
     c_voice.pack_start(vrow1, False, False, 0)
     c_voice.pack_start(mic_combo, False, False, 0)
     c_voice.pack_start(spk_combo, False, False, 0)

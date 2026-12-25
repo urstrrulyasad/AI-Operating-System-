@@ -263,7 +263,8 @@ class PCMStream:
             return self.frames.popleft()
 
     def utterance(self, wait_seconds: float, threshold: float, max_seconds: float = 8.0,
-                  cancelled: Callable[[], bool] | None = None) -> bytes:
+                  cancelled: Callable[[], bool] | None = None,
+                  quiet_observer: Callable[[float], None] | None = None) -> bytes:
         """Wait for speech, preserve 300ms pre-roll, stop at a 600ms speech endpoint."""
         before = deque(maxlen=3)
         spoken = []
@@ -286,6 +287,8 @@ class PCMStream:
                     spoken.extend(before)
                     spoken.append(frame)
                 else:
+                    if quiet_observer is not None:
+                        quiet_observer(level)
                     before.append(frame)
                     wait_frames -= 1
                     if wait_frames <= 0:
@@ -408,6 +411,12 @@ def record_clip(
 ) -> tuple[Path | None, bytes]:
     """Record a mono 16kHz PCM16 WAV clip (optional pre-roll + auto-gain). Returns (wav_path, raw_pcm)."""
     raw_pcm = stream.utterance(seconds, threshold, cancelled=cancelled) if stream else record_raw_pcm(seconds, caps, sample_rate=sample_rate, target=target)
+    return prepare_pcm_clip(raw_pcm, sample_rate, preroll_pcm=preroll_pcm)
+
+
+def prepare_pcm_clip(raw_pcm: bytes, sample_rate: int = 16000, *,
+                     preroll_pcm: bytes = b"") -> tuple[Path | None, bytes]:
+    """Write a private temporary WAV only after the caller accepts the PCM."""
     if len(raw_pcm) < 64:
         return None, b""
     combined = normalize_pcm16((preroll_pcm + raw_pcm) if preroll_pcm else raw_pcm)

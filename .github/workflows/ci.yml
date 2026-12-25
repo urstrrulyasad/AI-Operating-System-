@@ -52,7 +52,7 @@ jobs:
       - name: Install daemon & voice dependencies
         run: |
           (cd daemon && uv sync --extra dev)
-          (cd voice && uv sync --extra dev)
+          (cd voice && uv sync --python 3.13 --extra dev --extra wake)
 
       - name: Lint Python source (ruff check)
         run: uvx ruff check daemon/vision_daemon voice/vision_voice llm/finetune || true
@@ -67,8 +67,11 @@ jobs:
           PYTHONPATH=. daemon/.venv/bin/python -m pytest llm/tests -v --junitxml=reports/llm-junit.xml
           PYTHONPATH=. daemon/.venv/bin/python llm/finetune/eval_model.py --validate-data llm/finetune/eval_500_cases.jsonl
 
-      - name: Run voice layer tests
-        run: (cd voice && uv run pytest -v --junitxml=../reports/voice-junit.xml)
+      - name: Run voice layer tests (including native offline keyword spotter)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq espeak-ng
+          command -v espeak-ng
+          (cd voice && uv run --python 3.13 --extra dev --extra wake python -c 'import pocketsphinx' && uv run --python 3.13 --extra dev --extra wake pytest -v --junitxml=../reports/voice-junit.xml)
 
       - name: Verify native Wi-Fi bindings and connection profiles
         run: |
