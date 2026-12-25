@@ -94,3 +94,12 @@ def test_mixed_known_sequence_does_not_need_llm():
     assert [c["name"] for c in route_os_sequence("open calculator and then check wifi status")] == ["app_launch", "network_status"]
     assert not route_os_sequence("open calculator and then run sudo ls")
     assert not route_os_sequence("open calculator and then make an unsupported action")
+
+
+def test_word_fsd_rejects_dtd_in_utf16(tmp_path):
+    p = tmp_path / "untrusted.docx"
+    payload = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE doc [<!ENTITY x "expanded">]><doc>&x;</doc>'
+    with zipfile.ZipFile(p, "w") as f:
+        f.writestr("word/document.xml", payload.encode("utf-16"))
+    result = _file_read({"path": str(p)}, None)
+    assert not result["ok"]

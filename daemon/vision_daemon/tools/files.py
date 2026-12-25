@@ -7,7 +7,7 @@ import asyncio
 import subprocess
 import tempfile
 import zipfile
-import xml.etree.ElementTree as ET
+from xml.parsers import expat
 import shutil
 import time
 from pathlib import Path
@@ -72,6 +72,62 @@ def _file_search(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     return {"ok": True, "matches": matches, "truncated": False}
 
 
+def _extract_docx_text(raw: bytes) -> str:
+    """Stream only Word paragraph text, with DTD/entity handling fail-closed.
+
+    The caller bounds XML to 2 MiB. Expat does not resolve external references
+    here, and explicitly rejecting DOCTYPE also prevents internal entity expansion,
+    including XML encoded as UTF-16. No XML tree or document relationships are loaded.
+    """
+    parser = expat.ParserCreate(namespace_separator="}")
+    ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    paragraphs: list[str] = []
+    text_parts: list[str] = []
+    depth = 0
+    text_depth = 0
+    size = 0
+
+    def reject(*_args):
+        raise ValueError("DTD or entity declarations are not supported.")
+
+    def start(name, _attrs):
+        nonlocal depth, text_depth
+        depth += 1
+        if depth > 128:
+            raise ValueError("Document nesting exceeds extraction limit.")
+        if name == ns + "t":
+            text_depth += 1
+
+    def chars(data):
+        nonlocal size
+        if text_depth and size <= MAX_READ_BYTES:
+            part = data[:MAX_READ_BYTES + 1 - size]
+            text_parts.append(part)
+            size += len(part)
+
+    def end(name):
+        nonlocal depth, text_depth, size
+        if name == ns + "t":
+            text_depth -= 1
+        if name == ns + "p" and size <= MAX_READ_BYTES:
+            paragraphs.append("".join(text_parts))
+            text_parts.clear()
+            size += 1
+        depth -= 1
+
+    parser.StartDoctypeDeclHandler = reject
+    parser.EntityDeclHandler = reject
+    parser.ExternalEntityRefHandler = reject
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = chars
+    parser.Parse(raw, True)
+    if text_parts:
+        paragraphs.append("".join(text_parts))
+    return "\n".join(paragraphs)
+
+
 def _read_file_sync(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     path = _resolve_user_path(str(args.get("path", "")))
     if not path.is_file():
@@ -98,19 +154,14 @@ def _read_file_sync(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
                     if info.file_size > 2 * 1024 * 1024:
                         return {"ok": False, "error": "Word document XML exceeds extraction limit."}
                     raw = archive.read(info)
-                if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
-                    return {"ok": False, "error": "Document contains unsupported XML declarations."}
-                root = ET.fromstring(raw)
-                ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-                text = "\n".join("".join(t.text or "" for t in part.iter(ns + "t"))
-                                 for part in root.iter(ns + "p"))
+                text = _extract_docx_text(raw)
                 content = text[:MAX_READ_BYTES]
                 truncated = len(text) > MAX_READ_BYTES
             if not content.strip():
                 return {"ok": False, "error": "No extractable text; scanned documents may require OCR."}
             return {"ok": True, "path": str(path), "content": content, "truncated": truncated,
                     "extraction_scope": "first 20 pages, text only" if suffix == ".pdf" else "main document text only"}
-        except (OSError, ValueError, RuntimeError, KeyError, zipfile.BadZipFile, ET.ParseError,
+        except (OSError, ValueError, RuntimeError, KeyError, zipfile.BadZipFile, expat.ExpatError,
                 subprocess.SubprocessError):
             return {"ok": False, "error": "Document text extraction failed."}
     # Read only the promised amount; slicing read_bytes() loads the entire file.
