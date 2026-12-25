@@ -71,8 +71,11 @@ def _file_read(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     path = _resolve_user_path(str(args.get("path", "")))
     if not path.is_file():
         return {"ok": False, "error": f"File not found: {path}"}
-    data = path.read_bytes()[:MAX_READ_BYTES]
-    truncated = path.stat().st_size > MAX_READ_BYTES
+    # Read only the promised amount; slicing read_bytes() loads the entire file.
+    with path.open("rb") as handle:
+        data = handle.read(MAX_READ_BYTES + 1)
+    truncated = len(data) > MAX_READ_BYTES
+    data = data[:MAX_READ_BYTES]
     return {
         "ok": True,
         "path": str(path),

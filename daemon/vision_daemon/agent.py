@@ -16,7 +16,7 @@ from .app_discovery import launch_discovered_app, match_app
 from .app_installer import launch_install_terminal, parse_install_intent, resolve_install_plan
 from .config import VisionConfig
 from .desktop_broker import SESSION_TOOLS
-from .fast_router import route_os_intent, summarize_fast_result
+from .fast_router import route_app_sequence, route_os_intent, summarize_fast_result
 from .integrity import IntegrityReport
 from .learning import LearningEngine
 from .llm_client import LLMUnavailableError, LlamaServerClient
@@ -182,6 +182,8 @@ class VisionAgent:
                     await self.emit({"type": "state", "state": "idle"})
                     return {"ok": True, "reply": final_reply, "tokens_per_sec": 0.0, "steps": []}
 
+            fast_plan = route_app_sequence(cleaned, max_steps)
+            fast_summaries: list[str] = []
             for step_idx in range(max_steps):
                 if self._cancel_event.is_set():
                     task_failed = True
@@ -192,7 +194,7 @@ class VisionAgent:
                 # Routed calls STILL pass through schema validation, SafetyGate, ApprovalQueue & AuditLog.
                 adaptive_mapping_id: int | None = None
                 used_llm_step = False
-                fast_env = route_os_intent(cleaned) if step_idx == 0 else None
+                fast_env = fast_plan[step_idx] if step_idx < len(fast_plan) else (route_os_intent(cleaned) if step_idx == 0 else None)
                 if fast_env is None and step_idx == 0 and self.learning is not None:
                     adaptive = self.learning.resolve_adaptive_intent(cleaned)
                     if adaptive is not None:
@@ -380,6 +382,10 @@ class VisionAgent:
                         decision="invalid_rejected",
                     )
                     await self.emit({"type": "tool_event", "event": step})
+                    if fast_plan:
+                        task_failed = True
+                        final_reply = str(step["result"]["error"])
+                        break
                     messages.append({"role": "assistant", "content": json.dumps(env)})
                     messages.append(
                         {
@@ -434,6 +440,10 @@ class VisionAgent:
                         decision="blocked",
                     )
                     await self.emit({"type": "tool_event", "event": step})
+                    if fast_plan:
+                        task_failed = True
+                        final_reply = str(step["result"]["error"])
+                        break
                     messages.append({"role": "assistant", "content": json.dumps(env)})
                     messages.append(
                         {
@@ -560,7 +570,10 @@ class VisionAgent:
                     final_reply = str(result.get("summary") or "Action started; completion is not verified.")
                     break
                 if fast_env is not None:
-                    final_reply = summarize_fast_result(tool_name, tool_args, result)
+                    fast_summaries.append(summarize_fast_result(tool_name, tool_args, result))
+                    if fast_plan and step_idx + 1 < len(fast_plan):
+                        continue
+                    final_reply = ' '.join(fast_summaries)
                     break
 
                 await self.emit({"type": "state", "state": "thinking"})

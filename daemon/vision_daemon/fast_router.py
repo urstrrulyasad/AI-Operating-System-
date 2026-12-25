@@ -97,13 +97,13 @@ def route_os_intent(user_text: str) -> dict[str, Any] | None:
         return _call("system_volume", {"action": "up"}, "Increase audio volume")
     if re.fullmatch(r"(?:volume\s+down|(?:turn|lower|decrease|reduce)\s+(?:the\s+)?(?:volume|sound)(?:\s+down)?|make\s+it\s+quieter|quieter)", low):
         return _call("system_volume", {"action": "down"}, "Decrease audio volume")
-    m = re.match(r"^(?:set|change|put)?\s*(?:the\s+)?(?:volume|sound)(?:\s+to)?\s+(\d{1,3})\s*%?$", low)
+    m = re.match(r"^(?:set|change|put)?\s*(?:the\s+)?(?:volume|sound)(?:\s+to)?\s+(\d{1,3})\s*(?:%|percent|per\s+cent)?$", low)
     if m:
         lvl = max(0, min(100, int(m.group(1))))
         return _call("system_volume", {"action": "set", "level": lvl}, f"Set volume to {lvl}%")
 
     # 5. Brightness control
-    m = re.match(r"^(?:set|change|adjust|lower|dim)?\s*(?:the\s+|screen\s+)?brightness(?:\s+to)?\s+(\d{1,3})\s*%?$", low)
+    m = re.match(r"^(?:set|change|adjust|lower|dim)?\s*(?:the\s+|screen\s+)?brightness(?:\s+to)?\s+(\d{1,3})\s*(?:%|percent|per\s+cent)?$", low)
     if m:
         lvl = max(5, min(100, int(m.group(1))))
         return _call("system_brightness", {"level": lvl}, f"Set brightness to {lvl}%")
@@ -171,6 +171,27 @@ def route_os_intent(user_text: str) -> dict[str, Any] | None:
         return _call("audit_recent", {"limit": 10}, "Fetch recent audit entries")
 
     return None
+
+
+def route_app_sequence(user_text: str, max_steps: int = 5) -> list[dict[str, Any]]:
+    """Resolve conjunctive, allowlisted app launches only, or abstain entirely."""
+    if len(user_text) > 200 or _DISALLOWED_RE.search(user_text):
+        return []
+    text = _strip_polite_prefix(user_text)
+    parts = re.split(r"\s+and\s+", text, flags=re.I)
+    if not 2 <= len(parts) <= max_steps:
+        return []
+    plan = []
+    for index, part in enumerate(parts):
+        if index and not re.match(r"^(?:open|launch|start|bring|show|run)\b", part, re.I):
+            part = "open " + part
+        call = route_os_intent(part)
+        if not call or call["name"] != "app_launch":
+            return []
+        if any(previous["arguments"] == call["arguments"] for previous in plan):
+            return []
+        plan.append(call)
+    return plan
 
 
 def summarize_fast_result(tool_name: str, args: dict[str, Any], result: dict[str, Any]) -> str:

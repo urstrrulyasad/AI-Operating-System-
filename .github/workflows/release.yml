@@ -8,11 +8,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-vision-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
 jobs:
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.head_branch == 'main' || startsWith(github.event.workflow_run.head_branch, 'v')) }}
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.head_branch == 'main' || startsWith(github.event.workflow_run.head_branch, 'v')) }}
     permissions:
       contents: write
 
@@ -27,6 +31,21 @@ jobs:
           path: release-assets
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Validate release artifact provenance
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          python - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          assets = Path("release-assets")
+          info = json.loads((assets / "BUILD_INFO.json").read_text())
+          if info.get("commit") != os.environ["HEAD_SHA"]:
+              raise SystemExit("Release bundle commit does not match completed build")
+          if info.get("product") != "Vision OS" or int(info.get("iso_bytes", 0)) <= 0:
+              raise SystemExit("Invalid Vision OS build metadata")
+          PYTHON
 
       - name: Determine release channel & tag
         id: meta
@@ -68,24 +87,35 @@ jobs:
         if: ${{ steps.meta.outputs.rolling == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_NAME: ${{ steps.meta.outputs.name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
+          # An older completed build must not replace a newer rolling release.
+          CURRENT_MAIN="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
+          if [[ "$CURRENT_MAIN" != "$HEAD_SHA" ]]; then
+            echo "Skipping superseded development build"
+            exit 0
+          fi
           gh release delete vision-dev --yes --cleanup-tag || true
           gh release create vision-dev release-assets/* \
-            --title "${{ steps.meta.outputs.name }}" \
+            --title "$RELEASE_NAME" \
             --notes-file release-assets/RELEASE_NOTES.md \
             --prerelease \
-            --target "${{ github.event.workflow_run.head_sha }}"
+            --target "$HEAD_SHA"
 
       - name: Publish immutable versioned release
         if: ${{ steps.meta.outputs.rolling == 'false' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_NAME: ${{ steps.meta.outputs.name }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
           PRERELEASE_FLAG=""
-          if [[ "${{ steps.meta.outputs.prerelease }}" == "true" ]]; then
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          gh release create "${{ steps.meta.outputs.tag }}" release-assets/* \
-            --title "${{ steps.meta.outputs.name }}" \
+          gh release create "$RELEASE_TAG" release-assets/* \
+            --title "$RELEASE_NAME" \
             --notes-file release-assets/RELEASE_NOTES.md \
             ${PRERELEASE_FLAG}

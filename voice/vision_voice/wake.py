@@ -10,6 +10,8 @@ import wave
 from collections import deque
 from pathlib import Path
 
+from .prefs import private_runtime_dir
+
 _WHISPER_NOISE_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)")
 
 # Words that contain 'vision' as a suffix/substring and must NEVER trigger wake-word detection.
@@ -134,14 +136,12 @@ def consume_ptt_trigger(trigger_path: Path) -> bool:
 
 def acquire_instance_lock(lock_path: Path | None = None):
     """Acquire a non-blocking per-user singleton lock. Returns file handle or None if already running."""
-    if lock_path is None:
-        xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
-        base = Path(xdg_rt) if xdg_rt and Path(xdg_rt).is_dir() else Path("/tmp")
-        uid = os.getuid() if hasattr(os, "getuid") else "user"
-        lock_path = base / f"vision-voice-{uid}.lock"
     try:
+        if lock_path is None:
+            lock_path = private_runtime_dir() / "vision-voice.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fh = lock_path.open("a+", encoding="utf-8")
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        fh = os.fdopen(fd, "r+", encoding="utf-8")
         try:
             import fcntl
 

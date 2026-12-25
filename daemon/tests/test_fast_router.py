@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from vision_daemon.fast_router import route_os_intent
+from vision_daemon.fast_router import route_app_sequence, route_os_intent
 from vision_daemon.tools import build_default_registry
 
 
@@ -15,6 +15,8 @@ def test_fast_router_valid_os_commands() -> None:
         ("Check my RAM usage", "system_stats", {}),
         ("Am I online?", "network_status", {}),
         ("Mute audio", "system_volume", {"action": "mute"}),
+        ("Set volume to 30 percent", "system_volume", {"action": "set", "level": 30}),
+        ("Set brightness to 45 per cent", "system_brightness", {"level": 45}),
         ("Set volume to 50%", "system_volume", {"action": "set", "level": 50}),
         ("Set brightness to 40", "system_brightness", {"level": 40}),
         ("Read ~/notes.txt.", "file_read", {"path": "~/notes.txt"}),
@@ -53,3 +55,12 @@ def test_fast_router_skips_injection_chaining_and_chat() -> None:
     ]
     for prompt in skip_cases:
         assert route_os_intent(prompt) is None, f"Fast router must NOT handle: {prompt}"
+
+
+
+def test_ordered_app_sequence_is_all_or_nothing():
+    for text in ("open terminal and browser", "Hey Vision, open terminal and launch browser"):
+        assert [c["arguments"]["app"] for c in route_app_sequence(text)] == ["terminal", "browser"]
+    for text in ("open terminal and delete files", "open terminal && browser", "open terminal and browser; ls", "open terminal and terminal", "open terminal and unknown app"):
+        assert route_app_sequence(text) == []
+    assert route_app_sequence("open terminal and browser", max_steps=1) == []

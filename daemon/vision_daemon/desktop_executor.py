@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import pwd
 import shutil
 import subprocess
 from typing import Any
@@ -78,6 +77,8 @@ async def execute_operation(operation: str, arguments: Any) -> dict[str, Any]:
 
 
 async def run_client() -> None:
+    import pwd
+
     core_uid = pwd.getpwnam("vision").pw_uid
     while True:
         writer = None

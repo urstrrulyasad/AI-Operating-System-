@@ -10,6 +10,8 @@ StartLimitBurst=5
 Type=simple
 User=vision
 Group=vision
+SupplementaryGroups=vision-desktop
+UMask=0077
 Environment=VISION_CONFIG_PATH=/usr/share/vision/model.toml
 Environment=VISION_DATA_DIR=/var/lib/vision
 Environment=VISION_SERVICE_MODE=1

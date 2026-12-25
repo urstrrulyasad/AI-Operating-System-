@@ -48,3 +48,35 @@ class VoiceStreamTests(unittest.TestCase):
         self.assertEqual(match_wake_word("Hey Vision, open MyFile.txt!"), (True, "open MyFile.txt!"))
         self.assertEqual(match_wake_word("Hey Vision"), (True, ""))
         self.assertFalse(match_wake_word("Vision open terminal", strict=True)[0])
+
+
+
+class PrivateRuntimeTests(unittest.TestCase):
+    def test_private_fallback_and_atomic_write(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from vision_voice.prefs import runtime_status_path, write_voice_status
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_RUNTIME_DIR": ""}), patch("vision_voice.prefs.Path.home", return_value=Path(tmp)):
+            target = runtime_status_path()
+            self.assertEqual(target.parent, Path(tmp) / ".cache" / "vision-voice")
+            write_voice_status({"state": "READY"}, target)
+            self.assertTrue(target.is_file())
+            if os.name != "nt":
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(target.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_lock_refuses_symlink(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from vision_voice.wake import acquire_instance_lock
+        if not hasattr(os, "O_NOFOLLOW"):
+            self.skipTest("O_NOFOLLOW unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            target.write_text("keep")
+            link = Path(tmp) / "lock"
+            link.symlink_to(target)
+            self.assertIsNone(acquire_instance_lock(link))
+            self.assertEqual(target.read_text(), "keep")

@@ -26,7 +26,10 @@ def _make_engine(tmp_path: Path) -> LearningEngine:
 
 def test_secret_redaction_and_opt_out(tmp_path: Path) -> None:
     le = _make_engine(tmp_path)
-    s = "token=abc12345 mail me at user@example.com key=sk-1234567890abcdef12345 ghp_abcdefghijklmnopqrstuv"
+    # Synthetic fixtures are assembled in memory, not stored as credential literals.
+    fake_openai = "sk-" + "1234567890abcdef12345"
+    fake_github = "ghp_" + "abcdefghijklmnopqrstuv"
+    s = f"token=abc12345 mail me at user@example.com key={fake_openai} {fake_github}"
     red = redact_for_learning(s)
     assert "abc12345" not in red
     assert "user@example.com" not in red

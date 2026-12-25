@@ -123,7 +123,7 @@ class ScriptedLLM:
 
 
 class ExecutionTests(unittest.TestCase):
-    def run_plan(self, fail=False):
+    def run_plan(self, fail=False, prompt="Please perform the two requested desktop actions", fail_on=None):
         plan = [
             {"type": "tool_call", "name": "app_launch", "arguments": {"app": "terminal"}},
             {"type": "tool_call", "name": "app_launch", "arguments": {"app": "browser"}},
@@ -132,13 +132,13 @@ class ExecutionTests(unittest.TestCase):
         calls = []
         async def executor(operation, arguments):
             calls.append((operation, arguments))
-            return {"ok": False, "error": "No active desktop"} if fail else {"ok": True, "launched": arguments["app"]}
+            return {"ok": False, "error": "No active desktop"} if fail or len(calls) == fail_on else {"ok": True, "launched": arguments["app"]}
         with tempfile.TemporaryDirectory() as tmp:
             config = replace(load_config(), data_dir=Path(tmp))
             report = IntegrityReport(True, True, "manifest.sha256", "a"*64, 7)
-            app = create_app(config, llm_client=ScriptedLLM(plan), integrity_report=report, desktop_executor=executor)
+            app = create_app(config, llm_client=ScriptedLLM([] if prompt.startswith("open terminal") else plan), integrity_report=report, desktop_executor=executor)
             with TestClient(app) as client:
-                data = client.post("/api/ask", json={"text": "Please perform the two requested desktop actions", "source": "voice"}).json()
+                data = client.post("/api/ask", json={"text": prompt, "source": "voice"}).json()
         return data, calls
 
     def test_two_actions_acknowledged_in_order(self):
@@ -160,3 +160,28 @@ class ExecutionTests(unittest.TestCase):
         with patch("vision_daemon.tools.apps.shutil.which", return_value="/usr/bin/foot"), patch("vision_daemon.tools.apps.resolve_desktop_env", return_value=({}, True)), patch("vision_daemon.tools.apps.subprocess.Popen") as popen, patch("vision_daemon.tools.apps.time.sleep"):
             popen.return_value.poll.return_value = 1
             self.assertFalse(_app_launch({"app": "terminal"}, None)["ok"])
+
+
+    def test_natural_compound_command_without_llm(self):
+        data, calls = self.run_plan(prompt="open terminal and browser")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(data["ok"], data)
+        self.assertIn("terminal", data["reply"])
+        self.assertIn("browser", data["reply"])
+
+    def test_natural_compound_reports_partial_result(self):
+        data, calls = self.run_plan(prompt="open terminal and browser", fail_on=2)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(data["ok"], data)
+        self.assertEqual(data["task_status"], "partial")
+
+
+    def test_large_file_read_is_bounded(self):
+        from vision_daemon.tools.files import _file_read, MAX_READ_BYTES
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "large.txt"
+            target.write_bytes(b"x" * (MAX_READ_BYTES + 20))
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded read")):
+                result = _file_read({"path": str(target)}, None)
+            self.assertTrue(result["truncated"])
+            self.assertEqual(len(result["content"]), MAX_READ_BYTES)

@@ -73,7 +73,19 @@ class DesktopBroker:
             raise OSError("desktop broker path is not a Unix socket")
         self.path.unlink(missing_ok=True)
         self.server = await asyncio.start_unix_server(self._connect, path=str(self.path), limit=MAX_MESSAGE)
-        os.chmod(self.path, 0o666)  # kernel credentials + active-seat check gate clients
+        try:
+            if self.path == SOCKET_PATH:
+                # Dedicated group shared only with installed login users. The service
+                # retains its existing primary group for private database files.
+                import grp
+
+                os.chown(self.path, -1, grp.getgrnam("vision-desktop").gr_gid)
+                os.chmod(self.path, 0o660)
+            else:
+                os.chmod(self.path, 0o600)
+        except (OSError, KeyError):
+            await self.close()
+            raise OSError("Cannot secure desktop broker socket") from None
 
     async def _connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
