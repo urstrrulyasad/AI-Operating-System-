@@ -21,13 +21,13 @@ CMDLINE = Path("/proc/cmdline")
 
 CSS = b"""
 window {
-    background-color: #0b0c12;
+    background-color: #06111e;
     color: #f4f4f5;
     font-family: "Inter", sans-serif;
 }
 headerbar {
     background-image: none;
-    background-color: #10121c;
+    background-color: #0b1d2c;
     color: #f4f4f5;
     border-bottom: 1px solid rgba(255, 255, 255, 0.12);
 }
@@ -46,7 +46,7 @@ headerbar button.titlebutton.close:hover { background-color: #e11d48; color: #ff
 }
 .tagline {
     font-size: 14px;
-    color: #d4d4d8;
+    color: #c8dde8;
 }
 .badge {
     font-size: 12px;
@@ -59,7 +59,7 @@ headerbar button.titlebutton.close:hover { background-color: #e11d48; color: #ff
 }
 .desc {
     font-size: 12px;
-    color: #a1a1aa;
+    color: #8eacbf;
 }
 button.btn-try {
     background-image: none;
@@ -77,16 +77,16 @@ button.btn-try:hover {
 }
 button.btn-install {
     background-image: none;
-    background-color: #e11d48;
+    background-color: #176780;
     color: #ffffff;
-    border: 1px solid #fb7185;
+    border: 1px solid #63e6ec;
     border-radius: 12px;
     padding: 12px 22px;
     font-size: 14px;
     font-weight: 700;
 }
 button.btn-install:hover {
-    background-color: #f43f5e;
+    background-color: #63e6ec;
 }
 """
 

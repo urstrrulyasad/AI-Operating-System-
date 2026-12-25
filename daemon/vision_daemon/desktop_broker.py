@@ -124,7 +124,7 @@ class DesktopBroker:
                     return {"ok": False, "error": "Desktop request too large."}
                 writer.write(packet)
                 await asyncio.wait_for(writer.drain(), 3)
-                raw = await asyncio.wait_for(reader.readline(), 15)
+                raw = await asyncio.wait_for(reader.readline(), 25 if operation == "file_read" else 15)
                 data = json.loads(raw)
                 result = data.get("result")
                 if data.get("id") != request_id or not isinstance(result, dict) or not isinstance(result.get("ok"), bool):

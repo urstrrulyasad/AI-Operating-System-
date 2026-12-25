@@ -294,6 +294,39 @@ class LoopGuard:
             tail = trimmed_tail
         return system_msgs + tail
 
+    def compress_task_context(self, messages: list[dict[str, Any]], goal: str,
+                              steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Pin the user's active objective and verified progress when context rolls over."""
+        prefix = "Current task objective (preserve until completed):"
+        has_anchor = any(str(m.get("content", "")).startswith(prefix) for m in messages)
+        if not has_anchor and self._within_budget(messages):
+            return messages
+        system = [m for m in messages if m.get("role") == "system"]
+        rest = [m for m in messages if m.get("role") != "system"
+                and m.get("content") != goal and not str(m.get("content", "")).startswith(prefix)]
+        # Only names/statuses from our execution ledger, never embedded tool text.
+        progress = ", ".join(f"{s.get('tool', '?')}={s.get('status', '?')}" for s in steps[-12:])
+        budget = max(128, self._config.max_context_tokens - self._total_tokens(system))
+        cap = max(120, min(len(goal), (budget * 4) // 2))
+        excerpt = goal[:cap] + (" [truncated]" if len(goal) > cap else "")
+        anchor = {"role": "user", "content": f"{prefix}\n{excerpt}\nExecution ledger: {progress or 'none'}"}
+        result = system + [anchor]
+        # Keep most recent evidence; older history is optional, not the objective.
+        selected = []
+        for item in reversed(rest):
+            candidate = result + [item] + selected
+            if self._within_budget(candidate):
+                selected.insert(0, item)
+            elif not selected:
+                remaining = self._config.max_context_tokens - self._total_tokens(result)
+                if remaining > 25:
+                    snippet = str(item.get("content", ""))[:max(32, (remaining - 12) * 4)]
+                    selected.insert(0, {**item, "content": snippet + " [truncated]"})
+                break
+            else:
+                break
+        return result + selected
+
     def reset(self) -> None:
         """Clear all tracked loop state."""
         self._call_counts.clear()

@@ -11,7 +11,7 @@ export const App: React.FC = () => {
   const [statusOpen, setStatusOpen] = useState(false);
   const [compact, setCompact] = useState(() => {
     if (typeof window === 'undefined') return true;
-    return !new URLSearchParams(window.location.search).has('full');
+    return new URLSearchParams(window.location.search).has('compact');
   });
   const [reducedMotion, setReducedMotion] = useState(
     () => typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true,
@@ -26,6 +26,10 @@ export const App: React.FC = () => {
       className="h-screen w-screen overflow-hidden"
     >
       <JarvisStatusHome
+        messages={vision.messages}
+        tokensPerSec={vision.tokensPerSec}
+        llmOnline={vision.llmOnline}
+        onSend={vision.sendPrompt}
         connected={vision.connected}
         state={vision.agentState}
         voice={vision.voice}

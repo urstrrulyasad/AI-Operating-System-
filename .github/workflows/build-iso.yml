@@ -94,6 +94,20 @@ jobs:
             vision-iso-builder:trixie \
             /work/iso/build-iso.sh
 
+      - name: Measure sealed offline LLM in built rootfs (real CPU decode)
+        run: |
+          docker run --rm --network none \
+            -v "${PWD}:/work" -v vision-rootfs-cache:/cache \
+            --entrypoint /bin/bash vision-iso-builder:trixie -c '
+              set -euo pipefail
+              ROOT=/cache/vision-rootfs/chroot
+              chroot "$ROOT" /usr/local/lib/vision/run_llama_server.sh >/work/dist/INFERENCE_SERVER.log 2>&1 &
+              PID=$!
+              trap "kill $PID 2>/dev/null || true; wait $PID 2>/dev/null || true" EXIT
+              chroot "$ROOT" /usr/local/bin/vision-benchmark --wait 120 --runs 3 --tokens 96 | tee /work/dist/MODEL_BENCHMARK.json
+            '
+          test -s dist/MODEL_BENCHMARK.json
+
       - name: Validate hybrid ISO structure (BIOS + UEFI + SHA-256 + rootfs SBOM)
         run: |
           test -s dist/vision-os-amd64.iso
@@ -142,7 +156,7 @@ jobs:
             cp dist/vision-os-amd64.iso dist/release/
           fi
           cp dist/SHA256SUMS dist/BOOT_VERIFICATION_REPORT.md dist/release/
-          cp dist/SBOM.json docs/verification/KNOWN_ISSUES.md dist/release/
+          cp dist/SBOM.json dist/MODEL_BENCHMARK.json docs/verification/KNOWN_ISSUES.md dist/release/
           cat > dist/release/BUILD_INFO.json <<EOF
           {
             "product": "Vision OS",

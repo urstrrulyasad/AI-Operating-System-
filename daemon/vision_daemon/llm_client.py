@@ -86,6 +86,7 @@ class LlamaServerClient:
             "max_tokens": self.config.model.max_tokens,
             "stop": list(self.config.model.stop_tokens),
             "stream": False,
+            "cache_prompt": True,
         }
 
         mode = self.config.model.grammar_mode
@@ -109,11 +110,10 @@ class LlamaServerClient:
         elapsed = max(0.001, time.perf_counter() - t0)
         choice = data.get("choices", [{}])[0]
         raw_text = (choice.get("message") or {}).get("content", "") or ""
-        usage = data.get("usage") or {}
         timings = data.get("timings") or {}
         tps = float(timings.get("predicted_per_second") or 0.0)
-        if tps == 0.0 and usage.get("completion_tokens"):
-            tps = round(float(usage["completion_tokens"]) / elapsed, 1)
+        # Never label end-to-end throughput as decode speed. Missing server
+        # timings mean generation rate is unknown (0 is used as the API sentinel).
 
         envelope = self._extract_json(raw_text)
         return LLMResponse(

@@ -1,6 +1,6 @@
 """User-session executor: accepts only typed operations from the Vision core.
 
-No arbitrary argv, shell, file access or privilege escalation is exposed by
+No arbitrary argv, shell or privilege escalation is exposed by
 the bridge. The installed helper still requires normal system authentication.
 """
 from __future__ import annotations
@@ -20,6 +20,7 @@ from .desktop_broker import MAX_MESSAGE, SESSION_TOOLS, SOCKET_PATH, active_loca
 from .desktop_env import resolve_desktop_env
 from . import gui_control
 from .tools import build_default_registry
+from .workspace import WORKSPACE_TOOLS, execute_workspace
 
 
 def session_unlocked() -> bool:
@@ -102,6 +103,11 @@ async def execute_operation(operation: str, arguments: Any) -> dict[str, Any]:
             str(arguments.get("direction", "down")),
             int(arguments.get("amount", 3)),
         )
+    if operation in WORKSPACE_TOOLS:
+        spec = build_default_registry().get(operation)
+        if spec is None or set(arguments) - set(spec.parameters.get("properties", {})) or not Draft202012Validator(spec.parameters).is_valid(arguments):
+            return {"ok": False, "error": "Invalid workspace arguments."}
+        return await asyncio.to_thread(execute_workspace, operation, arguments)
     if operation not in SESSION_TOOLS:
         return {"ok": False, "error": "Unsupported desktop operation."}
     spec = build_default_registry().get(operation)

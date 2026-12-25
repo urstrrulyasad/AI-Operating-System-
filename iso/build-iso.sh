@@ -91,6 +91,8 @@ fi
 install -Dm755 "${BIN_CACHE}/llama-server" config/includes.chroot/usr/local/bin/llama-server
 install -Dm755 "${BIN_CACHE}/whisper-cli" config/includes.chroot/usr/local/bin/whisper-cli
 install -Dm755 "${REPO_ROOT}/llm/scripts/run_llama_server.sh" config/includes.chroot/usr/local/lib/vision/run_llama_server.sh
+install -Dm644 "${REPO_ROOT}/llm/scripts/choose_cpu_profile.py" config/includes.chroot/usr/local/lib/vision/choose_cpu_profile.py
+install -Dm755 "${REPO_ROOT}/llm/scripts/benchmark_runtime.py" config/includes.chroot/usr/local/bin/vision-benchmark
 
 # Stage sealed OS pack -> /usr/share/vision
 SEALED_STAGE="config/includes.chroot/usr/share/vision"
