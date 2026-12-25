@@ -1,0 +1,53 @@
+#!/bin/sh
+# User-session mode switch. Only the dedicated Vision HUD is focused/minimized;
+# ordinary applications, the AI service and voice service are never stopped.
+set -eu
+umask 077
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/vision-desktop"
+mode_file="$config_dir/mode"
+hud() {
+    wlrctl toplevel "$1" app_id:vision-hud app_id:chrome-127.0.0.1__-Default
+}
+preferred() {
+    if [ -f "$mode_file" ]; then
+        mode=$(cat "$mode_file" 2>/dev/null || true)
+        case "$mode" in ai|normal) printf '%s\n' "$mode"; return;; esac
+    fi
+    # Keep live USB convenient for installation; installed sessions start AI-first.
+    if [ -x /usr/local/bin/vision-installer ]; then echo normal; else echo ai; fi
+}
+remember() {
+    mkdir -p "$config_dir"
+    tmp=$(mktemp "$config_dir/.mode.XXXXXX")
+    printf '%s\n' "$1" > "$tmp"
+    mv -f "$tmp" "$mode_file"
+}
+case "${1:-status}" in
+    startup) exec "$0" "$(preferred)" ;;
+    ai)
+        remember ai
+        if hud find >/dev/null 2>&1; then
+            hud focus
+        else
+            exec /usr/local/lib/vision/launch-hud.sh
+        fi
+        ;;
+    normal)
+        # If the HUD is not running, the native desktop is already available.
+        if hud find >/dev/null 2>&1; then hud minimize; fi
+        remember normal
+        ;;
+    status) preferred ;;
+    task-status)
+        # No request text, arguments, results or window contents on the bar.
+        state=$(curl -fsS --max-time 1 http://127.0.0.1:8765/api/task-progress 2>/dev/null | jq -r '.state // "offline"' 2>/dev/null || true)
+        case "$state" in
+            thinking|executing) echo 'AI working' ;;
+            awaiting_approval) echo 'AI approval' ;;
+            speaking) echo 'AI responding' ;;
+            idle) echo 'AI idle' ;;
+            *) echo 'AI offline' ;;
+        esac
+        ;;
+    *) echo "Usage: vision-mode ai|normal|startup|status|task-status" >&2; exit 2 ;;
+esac

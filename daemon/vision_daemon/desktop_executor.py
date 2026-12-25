@@ -43,6 +43,19 @@ async def execute_operation(operation: str, arguments: Any) -> dict[str, Any]:
         return {"ok": False, "error": "Desktop session is locked or inactive."}
     if not resolve_desktop_env()[1]:
         return {"ok": False, "error": "No desktop display available."}
+    if operation == "desktop_normal_mode":
+        if arguments:
+            return {"ok": False, "error": "Invalid desktop mode arguments."}
+        # Fixed executable and fixed mode, not exposed to the LLM registry.
+        env, _ = resolve_desktop_env()
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run, ["/usr/local/bin/vision-mode", "normal"],
+                env=env, capture_output=True, timeout=6, check=False,
+            )
+            return {"ok": result.returncode == 0}
+        except (OSError, subprocess.SubprocessError):
+            return {"ok": False, "error": "Desktop mode switch unavailable."}
     if operation == "discovered_app":
         desktop_id = arguments.get("desktop_id")
         if set(arguments) != {"desktop_id"} or not isinstance(desktop_id, str):

@@ -218,7 +218,7 @@ cp -f /usr/share/applications/install-vision-os.desktop /home/vision/Desktop/
 chmod 0755 /home/vision/Desktop/install-vision-os.desktop
 chown -R vision:vision /home/vision
 [ -f /etc/xdg/labwc/autostart ] && chmod 0755 /etc/xdg/labwc/autostart
-chmod 0755 /usr/local/lib/vision/launch-hud.sh /usr/local/lib/vision/post-install.sh /usr/local/lib/vision/auto-driver-setup.sh /usr/local/lib/vision/install-app-with-retry.sh /usr/local/bin/vision-installer /usr/local/bin/vision-welcome /usr/local/bin/vision-toggle-motion /usr/local/bin/vision-control-center /usr/local/bin/vision-store /usr/local/bin/vision-app-diag /usr/local/bin/vision-learning-center /usr/local/bin/vision-network /usr/local/bin/vision-gui-helper
+chmod 0755 /usr/local/lib/vision/launch-hud.sh /usr/local/lib/vision/post-install.sh /usr/local/lib/vision/auto-driver-setup.sh /usr/local/lib/vision/install-app-with-retry.sh /usr/local/bin/vision-installer /usr/local/bin/vision-welcome /usr/local/bin/vision-toggle-motion /usr/local/bin/vision-control-center /usr/local/bin/vision-store /usr/local/bin/vision-app-diag /usr/local/bin/vision-learning-center /usr/local/bin/vision-network /usr/local/bin/vision-gui-helper /usr/local/bin/vision-mode
 /usr/bin/python3 /usr/local/bin/vision-network --check-dependencies
 
 # Install Sublime Text as default text editor (official GPG-signed APT repo, TLS verified; mousepad stays fallback)

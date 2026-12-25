@@ -39,6 +39,7 @@ from .memory import VisionMemory
 from .pty_bridge import handle_terminal_ws
 from .safety import SafetyGate
 from .scheduler import VisionScheduler
+from .task_progress import TaskProgress
 from .tools import build_default_registry
 from .tools.system import collect_system_stats
 
@@ -154,6 +155,11 @@ def create_app(
     learning = LearningEngine(cfg.data_dir / "learning.sqlite", registry, safety)
     llm = llm_client or LlamaServerClient(cfg)
     ws_manager = ConnectionManager()
+    progress = TaskProgress()
+
+    async def emit_task_event(event: dict[str, Any]) -> None:
+        progress.observe(event)
+        await ws_manager.broadcast(event)
     mute_marker = cfg.data_dir / "voice-muted"
     voice_status: dict[str, Any] = {
         "enabled": cfg.voice.enabled,
@@ -174,7 +180,7 @@ def create_app(
 
     scheduler = VisionScheduler(memory, _on_reminder, on_idle_learning=_on_idle_learning)
     broker = DesktopBroker() if os.environ.get("VISION_SERVICE_MODE") == "1" and desktop_executor is None else None
-    agent = VisionAgent(cfg, llm, registry, safety, memory, integrity, ws_manager.broadcast,
+    agent = VisionAgent(cfg, llm, registry, safety, memory, integrity, emit_task_event,
                         learning=learning, desktop_executor=desktop_executor or (broker.execute if broker else None))
 
     async def _telemetry_loop() -> None:
@@ -304,6 +310,27 @@ def create_app(
             "audit_entries": audit_count,
             "stats": collect_system_stats(),
         }
+
+    @app.get("/api/task-progress")
+    async def api_task_progress() -> dict[str, Any]:
+        # The native bar needs only lifecycle state, not the user's task text.
+        return progress.public_status()
+
+    @app.post("/api/desktop/normal-mode")
+    async def api_normal_mode(request: Request) -> dict[str, Any]:
+        # This is a UI-only action, not an LLM tool or arbitrary program launch.
+        # Require the installed same-origin HUD; preserve the existing token checks.
+        if request.headers.get("origin") not in allowed_origins:
+            raise HTTPException(status_code=403, detail="Switch modes from the local Vision HUD or desktop bar.")
+        if _integrity_locked():
+            raise HTTPException(status_code=423, detail="Use the native desktop bar to switch modes.")
+        executor = desktop_executor or (broker.execute if broker else None)
+        if executor is None:
+            raise HTTPException(status_code=503, detail="Native desktop unavailable. Use the desktop bar or Super+N.")
+        result = await executor("desktop_normal_mode", {})
+        if not result.get("ok"):
+            raise HTTPException(status_code=503, detail="Could not minimize the HUD. Use Super+N or the desktop bar.")
+        return {"ok": True}
 
     @app.get("/api/verify")
     async def api_verify() -> dict[str, Any]:
@@ -534,6 +561,7 @@ def create_app(
                     "voice": voice_status,
                     "hud_theme": cfg.hud.theme,
                     "pending_approvals": safety.list_pending(session_id=session_id),
+                    "task_progress": progress.snapshot(session_id),
                 }
             )
             while True:
