@@ -185,12 +185,24 @@ def _daemon_reachable(daemon_url: str) -> bool:
         return False
 
 
-def _post_event(daemon_url: str, hud_state: str, transcript: str | None = None, message: str | None = None) -> None:
+def _voice_paused(daemon_url: str) -> bool:
+    """A failed or malformed privacy-control request means no capture."""
+    try:
+        with httpx.Client(timeout=1.0, trust_env=False) as client:
+            response = client.get(f"{daemon_url}/api/voice/control")
+            response.raise_for_status()
+            return response.json().get("muted") is not False
+    except Exception:
+        return True
+
+
+def _post_event(daemon_url: str, hud_state: str, transcript: str | None = None,
+                message: str | None = None, audio_available: bool | None = None) -> None:
     try:
         with httpx.Client(timeout=2.0, trust_env=False) as client:
             client.post(
                 f"{daemon_url}/api/voice/event",
-                json={"state": hud_state, "transcript": transcript, "message": message},
+                json={"state": hud_state, "transcript": transcript, "message": message, "audio_available": audio_available},
             )
     except Exception:
         pass
@@ -241,6 +253,8 @@ def main() -> int:
     stream: PCMStream | None = None
     backoff_sec = 2.0
     last_spoken_end = 0.0
+    last_privacy_check = -10.0
+    privacy_paused = True
 
     diag: dict[str, object] = {
         "state": VoiceState.INITIALIZING.value,
@@ -270,7 +284,10 @@ def main() -> int:
         diag["rss_mb"] = _rss_mb()
         write_voice_status(diag)
         hud_st = _STATE_TO_HUD.get(st, "idle")
-        _post_event(daemon_url, hud_st, transcript=transcript, message=message)
+        available = (bool(diag["pipewire_ok"]) and bool(diag["whisper_ok"])
+                     and bool(diag["daemon_ok"]) and not bool(diag["mic_muted"])
+                     and st not in {VoiceState.AUDIO_UNAVAILABLE, VoiceState.INITIALIZING, VoiceState.RECOVERING})
+        _post_event(daemon_url, hud_st, transcript=transcript, message=message, audio_available=available)
 
     set_state(VoiceState.INITIALIZING, message="Initializing voice subsystem...")
 
@@ -289,13 +306,31 @@ def main() -> int:
             diag["last_error"] = "Speech playback failed."
         last_spoken_end = time.monotonic()
 
+    def paused(force: bool = False) -> bool:
+        nonlocal last_privacy_check, privacy_paused
+        now = time.monotonic()
+        if force or now - last_privacy_check >= 0.5:
+            privacy_paused = (_voice_paused(daemon_url) or not desktop_session_active()
+                              or not load_voice_prefs().get("enabled", True))
+            last_privacy_check = time.monotonic()
+        return stop_requested or privacy_paused
+
     def capture(seconds: float, target: str | None, threshold: float):
         nonlocal stream
+        if paused():
+            close_stream()
+            return None, b""
         if stream is None or stream.closed or stream.target != target:
             close_stream()
             stream = PCMStream(caps, sample_rate, target)
-        return record_clip(seconds, caps, sample_rate=sample_rate, target=target,
-                           stream=stream, threshold=threshold)
+        wav, raw = record_clip(seconds, caps, sample_rate=sample_rate, target=target,
+                               stream=stream, threshold=threshold, cancelled=paused)
+        if paused():
+            close_stream()
+            if wav:
+                wav.unlink(missing_ok=True)
+            return None, b""
+        return wav, raw
 
     try:
         while not stop_requested:
@@ -329,6 +364,13 @@ def main() -> int:
                 set_state(VoiceState.RECOVERING, message=str(diag["last_error"]))
                 time.sleep(backoff_sec)
                 backoff_sec = min(15.0, backoff_sec * 1.5)
+                continue
+
+            if paused(force=True):
+                close_stream()
+                if diag["state"] != VoiceState.MICROPHONE_MUTED.value:
+                    set_state(VoiceState.MICROPHONE_MUTED, message="Microphone paused by Vision privacy control.")
+                time.sleep(0.3)
                 continue
 
             if not caps.can_record:
@@ -473,7 +515,7 @@ def main() -> int:
                 # Do not execute audio captured before a mute/device switch.
                 current_prefs = load_voice_prefs()
                 current_ok, current_muted, _ = get_source_state(mic_target)
-                if (not current_prefs.get("enabled", True) or not current_ok or current_muted
+                if (paused(force=True) or not current_prefs.get("enabled", True) or not current_ok or current_muted
                         or select_best_microphone(str(current_prefs.get("selected_mic", ""))) != mic_target
                         or (not is_ptt and not current_prefs.get("wake_enabled", True))):
                     close_stream()
@@ -505,6 +547,9 @@ def main() -> int:
                     speak("Got it. Working on that now.")
                     last_spoken_end = time.monotonic()
                     set_state(VoiceState.THINKING, transcript=command)
+
+                if paused(force=True):
+                    continue
 
                 t1 = time.monotonic()
                 with httpx.Client(timeout=httpx.Timeout(600.0, connect=3.0), trust_env=False) as client:

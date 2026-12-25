@@ -57,3 +57,25 @@ users need membership in `vision-desktop` and a fresh login; live-image and
 Calamares installation scripts configure this automatically. Existing
 installations upgraded manually must set up the group before starting the
 updated service. Real hardware validation remains required.
+
+## HUD microphone privacy and security review
+
+The second GitHub CI run passed. Pip-audit, npm audit, Gitleaks and ShellCheck
+passed. Bandit identified only the dedicated group's necessary Unix socket
+write permission (B103). A single line-specific, documented exception covers
+that group-owned 0660 socket; peer credentials and active-session checks
+remain mandatory. No global rules are disabled.
+
+HUD microphone mute is now a persisted software privacy control, not just
+an icon: the voice service polls it during PCM capture, discards pending
+audio, closes the recorder and rechecks before command submission. A
+muted API voice request is rejected. The HUD updates from the daemon's
+acknowledgement and restores audio availability on recovery. HTTP and
+WebSocket transports check destination Host and client address to reduce
+DNS rebinding exposure. The software control is not a hardware microphone
+switch and cannot revoke a command already submitted; users can also use
+the physical mute switch or system audio settings.
+
+Additional local regressions verified persistent mute across restarts,
+blocked voice submission, buffer discard, fail-closed privacy control and
+availability recovery. Re-run full CI and security before publishing.

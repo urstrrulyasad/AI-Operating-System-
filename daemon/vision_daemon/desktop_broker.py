@@ -80,7 +80,9 @@ class DesktopBroker:
                 import grp
 
                 os.chown(self.path, -1, grp.getgrnam("vision-desktop").gr_gid)
-                os.chmod(self.path, 0o660)
+                # AF_UNIX connect requires write permission for the dedicated group;
+                # SO_PEERCRED and the active-seat check still authorize each request.
+                os.chmod(self.path, 0o660)  # nosec B103
             else:
                 os.chmod(self.path, 0o600)
         except (OSError, KeyError):

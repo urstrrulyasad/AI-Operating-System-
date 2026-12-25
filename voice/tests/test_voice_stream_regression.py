@@ -80,3 +80,28 @@ class PrivateRuntimeTests(unittest.TestCase):
             link.symlink_to(target)
             self.assertIsNone(acquire_instance_lock(link))
             self.assertEqual(target.read_text(), "keep")
+
+
+
+class VoicePrivacyTests(unittest.TestCase):
+    def test_muting_during_utterance_discards_buffer(self):
+        from unittest.mock import MagicMock
+        stream = object.__new__(PCMStream)
+        stream.read_frame = MagicMock(return_value=struct.pack("<1600h", *([400] * 1600)))
+        stream.flush = MagicMock()
+        flags = iter([False, False, True])
+        self.assertEqual(stream.utterance(3, .0015, cancelled=lambda: next(flags)), b"")
+        stream.flush.assert_called_once()
+        self.assertEqual(stream.read_frame.call_count, 2)
+
+    def test_privacy_control_fails_closed(self):
+        from vision_voice.main import _voice_paused
+        from unittest.mock import MagicMock
+        with patch("vision_voice.main.httpx.Client") as mock_client:
+            response = mock_client.return_value.__enter__.return_value.get.return_value
+            response.raise_for_status = MagicMock()
+            for payload, expected in [({"muted": True}, True), ({"muted": False}, False), ({}, True)]:
+                response.json.return_value = payload
+                self.assertEqual(_voice_paused("http://127.0.0.1:8765"), expected)
+            response.raise_for_status.side_effect = OSError("offline")
+            self.assertTrue(_voice_paused("http://127.0.0.1:8765"))

@@ -185,3 +185,43 @@ class ExecutionTests(unittest.TestCase):
                 result = _file_read({"path": str(target)}, None)
             self.assertTrue(result["truncated"])
             self.assertEqual(len(result["content"]), MAX_READ_BYTES)
+
+
+    def test_hud_mute_blocks_voice_and_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = replace(load_config(), data_dir=Path(tmp))
+            report = IntegrityReport(True, True, "manifest.sha256", "a"*64, 7)
+            def new_app():
+                return create_app(config, llm_client=ScriptedLLM([]), integrity_report=report)
+            with TestClient(new_app()) as client:
+                self.assertFalse(client.get("/api/voice/control").json()["muted"])
+                with client.websocket_connect("/ws") as ws:
+                    ws.receive_json()
+                    ws.send_json({"type": "voice_mute", "muted": True})
+                    for _ in range(10):
+                        event = ws.receive_json()
+                        if event.get("type") == "voice_state" and event.get("muted"):
+                            break
+                    else:
+                        self.fail("Mute acknowledgement missing")
+                    self.assertTrue(client.get("/api/voice/control").json()["muted"])
+                    denied = client.post("/api/ask", json={"text": "open terminal", "source": "voice"})
+                    self.assertEqual(denied.status_code, 409)
+            with TestClient(new_app()) as client:
+                self.assertTrue(client.get("/api/voice/control").json()["muted"])
+                with client.websocket_connect("/ws") as ws:
+                    self.assertTrue(ws.receive_json()["voice"]["muted"])
+                    ws.send_json({"type": "voice_mute", "muted": False})
+                    for _ in range(10):
+                        event = ws.receive_json()
+                        if event.get("type") == "voice_state" and event.get("muted") is False:
+                            break
+                    else:
+                        self.fail("Unmute acknowledgement missing")
+                self.assertFalse(client.get("/api/voice/control").json()["muted"])
+                # DNS rebinding / untrusted Host does not reach the local API.
+                self.assertEqual(client.get("/api/voice/control", headers={"Host": "evil.example"}).status_code, 403)
+                for available in (False, True):
+                    response = client.post("/api/voice/event", json={"state": "idle", "audio_available": available})
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(client.app.state.voice_status["audio_available"], available)
