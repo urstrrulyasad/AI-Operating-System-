@@ -115,6 +115,7 @@ export function useVisionWS() {
               setVoice((prev) => ({
                 ...prev,
                 state: msg.state ?? prev.state,
+                message: typeof msg.message === 'string' ? msg.message : null,
                 muted: typeof msg.muted === 'boolean' ? msg.muted : prev.muted,
                 audio_available: typeof msg.audio_available === 'boolean' ? msg.audio_available : msg.state === 'audio_unavailable' ? false : prev.audio_available,
               }));

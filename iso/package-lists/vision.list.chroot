@@ -38,6 +38,7 @@ unzip
 # Audio (PipeWire stack + Intel/AMD/SOF laptop mic firmware + espeak-ng TTS fallback)
 pipewire
 pipewire-pulse
+pulseaudio-utils
 pipewire-alsa
 wireplumber
 alsa-utils

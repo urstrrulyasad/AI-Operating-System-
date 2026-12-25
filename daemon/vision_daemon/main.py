@@ -151,6 +151,7 @@ def create_app(
     voice_status: dict[str, Any] = {
         "enabled": cfg.voice.enabled,
         "state": "idle",
+        "message": None,
         "wake_word": cfg.voice.wake_word,
         "audio_available": False,
         "muted": mute_marker.exists() or mute_marker.is_symlink(),
@@ -437,17 +438,18 @@ def create_app(
     async def api_voice_event(body: VoiceEventRequest) -> dict[str, Any]:
         state = "muted" if voice_status["muted"] else body.state
         voice_status["state"] = state
+        voice_status["message"] = None if voice_status["muted"] else body.message
         if body.audio_available is not None:
             voice_status["audio_available"] = body.audio_available
         elif body.state == "audio_unavailable":
             voice_status["audio_available"] = False
         await ws_manager.broadcast(
             {"type": "voice_state", "state": state, "transcript": body.transcript,
-             "message": body.message, "audio_available": voice_status["audio_available"],
+             "message": voice_status["message"], "audio_available": voice_status["audio_available"],
              "muted": voice_status["muted"]}
         )
-        if not voice_status["muted"] and body.state in {"listening", "thinking", "speaking", "idle"}:
-            await ws_manager.broadcast({"type": "state", "state": body.state})
+        # Voice capture/recognition is independent of the agent task lifecycle.
+        # A wake scan must not reset an unrelated text request to idle.
         return {"ok": True}
 
     @app.websocket("/ws")
@@ -523,6 +525,7 @@ def create_app(
                         voice_status["muted"] = True
                         await websocket.send_json({"type": "error", "message": "Could not persist microphone privacy setting."})
                     voice_status["state"] = "muted" if voice_status["muted"] else "idle"
+                    voice_status["message"] = None
                     await ws_manager.broadcast(
                         {"type": "voice_state", "state": voice_status["state"], "muted": voice_status["muted"],
                          "audio_available": voice_status["audio_available"]}

@@ -60,21 +60,37 @@ export const JarvisOverlay: React.FC<Props> = ({
             ? 'speaking'
             : 'idle';
 
+  const voiceOnly = state === 'idle' && !voice.muted;
+  const isTranscribing = voiceOnly && voice.state === 'transcribing';
+  const micOverloaded = voiceOnly && voice.state === 'mic_overloaded';
+  const wakeListening = voiceOnly && voice.state === 'wake_listening';
+  const statusText = voiceOnly && voice.state === 'muted'
+    ? 'MICROPHONE PAUSED'
+    : micOverloaded
+    ? 'CHECK MICROPHONE'
+    : isTranscribing
+      ? 'RECOGNIZING SPEECH'
+      : wakeListening
+        ? 'WAITING FOR WAKE WORD'
+        : voiceOnly && voice.state === 'disabled'
+          ? 'VOICE DISABLED'
+          : STATUS_TEXT[effectiveState];
   const isWorking =
+    isTranscribing ||
     effectiveState === 'listening' ||
     effectiveState === 'thinking' ||
     effectiveState === 'executing' ||
     effectiveState === 'speaking';
 
   const accent =
-    effectiveState === 'error'
+    micOverloaded || effectiveState === 'error'
       ? '#ff4444'
       : effectiveState === 'awaiting_approval'
         ? '#f59e0b'
         : 'var(--vision-accent)';
 
   const verified = integrity?.verified === true;
-  const micListening = effectiveState === 'listening' && !voice.muted;
+  const micListening = (effectiveState === 'listening' || wakeListening) && !voice.muted;
   const animate = isWorking && !reducedMotion;
 
   return (
@@ -101,13 +117,15 @@ export const JarvisOverlay: React.FC<Props> = ({
         className={`mb-4 px-3.5 py-1.5 rounded-full border backdrop-blur-md text-[11px] font-mono tracking-widest flex items-center gap-2 transition focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 ${
           voice.muted
             ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+            : micOverloaded
+              ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
             : micListening
               ? 'border-rose-400/75 bg-rose-500/20 text-rose-100'
               : 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
         }`}
       >
         {voice.muted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
-        <span>{voice.muted ? 'MIC MUTED' : micListening ? 'MIC LISTENING' : voice.audio_available ? 'MIC READY' : 'MIC OFFLINE'}</span>
+        <span>{voice.muted ? 'MIC MUTED' : voice.state === 'muted' ? 'MIC PAUSED' : micOverloaded ? 'MIC OVERLOADED' : isTranscribing ? 'MIC PROCESSING' : micListening ? 'MIC LISTENING' : voice.audio_available ? 'MIC READY' : 'MIC OFFLINE'}</span>
         {!voice.muted && voice.audio_available && (
           <span
             className={`w-2 h-2 rounded-full ${micListening ? 'bg-rose-400' : 'bg-emerald-400'} ${
@@ -195,7 +213,7 @@ export const JarvisOverlay: React.FC<Props> = ({
           style={{ color: accent }}
         >
           <span className={`w-2 h-2 rounded-full ${animate ? 'animate-ping' : ''}`} style={{ background: accent }} />
-          <span>{STATUS_TEXT[effectiveState]}</span>
+          <span>{statusText}</span>
         </div>
 
         {activeTool && isWorking && (
@@ -204,7 +222,7 @@ export const JarvisOverlay: React.FC<Props> = ({
           </div>
         )}
 
-        {isWorking && (
+        {isWorking && !isTranscribing && (
           <button
             onClick={onCancel}
             aria-label="Stop current AI task"
@@ -214,7 +232,10 @@ export const JarvisOverlay: React.FC<Props> = ({
           </button>
         )}
 
-        {!isWorking && effectiveState === 'idle' && (
+        {voiceOnly && voice.message && (
+          <p className="max-w-md text-center text-xs text-amber-100">{voice.message}</p>
+        )}
+        {!isWorking && !micOverloaded && effectiveState === 'idle' && voice.state !== 'disabled' && voice.state !== 'muted' && (
           <p className={`font-mono tracking-wider text-slate-300 ${a11yMode ? 'text-sm' : 'text-xs'}`}>
             Say <span className="text-rose-400">"Hey Vision"</span> or <span className="text-rose-400">"Vision"</span> · Ctrl+Alt+Space
           </p>

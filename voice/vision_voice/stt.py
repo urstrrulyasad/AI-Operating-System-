@@ -60,5 +60,5 @@ class WhisperSTT:
             check=False,
         )
         if proc.returncode != 0:
-            return ""
+            raise RuntimeError(f"Whisper speech recognition failed (exit {proc.returncode}). Run Test Mic & STT.")
         return " ".join(ln.strip() for ln in proc.stdout.splitlines() if ln.strip()).strip()

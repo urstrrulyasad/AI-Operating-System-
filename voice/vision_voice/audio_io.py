@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
@@ -32,6 +33,7 @@ class AudioDevice:
     description: str
     kind: str  # "source" | "sink"
     is_monitor: bool = False
+    is_default: bool = False
 
 
 def pipewire_socket_available() -> bool:
@@ -124,7 +126,8 @@ def list_audio_devices(kind: str = "source") -> list[AudioDevice]:
                         if m:
                             nid, desc = m.group(1), m.group(2).strip()
                             is_mon = kind == "source" and "monitor" in desc.lower()
-                            results.append(AudioDevice(name=nid, description=desc, kind=kind, is_monitor=is_mon))
+                            results.append(AudioDevice(name=nid, description=desc, kind=kind, is_monitor=is_mon,
+                                                       is_default='*' in stripped[:m.start()]))
                 return results
         except Exception:
             pass
@@ -148,7 +151,7 @@ def select_best_microphone(preferred: str = "") -> str | None:
                 return p.stdout.strip()
         except (OSError, subprocess.SubprocessError):
             pass
-    return physical[0].name if physical else None
+    return next((d.name for d in physical if d.is_default), physical[0].name if physical else None)
 
 
 def get_source_state(target: str | None = None) -> tuple[bool, bool, str]:
@@ -177,6 +180,31 @@ def get_source_state(target: str | None = None) -> tuple[bool, bool, str]:
     if p.returncode != 0 or not out.startswith("Volume:"):
         return False, False, p.stderr.strip() or "No microphone detected"
     return True, "MUTED" in out.upper(), out
+
+
+@dataclass(frozen=True)
+class PCMQuality:
+    rms: float
+    clipped_fraction: float
+    dc_offset: float
+
+    @property
+    def overloaded(self) -> bool:
+        # Do not send severely clipped or DC-saturated audio into wake matching.
+        # A few clipped peaks are tolerated; ordinary speech is not rejected.
+        return self.rms >= 0.75 or self.clipped_fraction >= 0.15 or abs(self.dc_offset) >= 0.35
+
+
+def pcm_quality(pcm: bytes) -> PCMQuality:
+    count = len(pcm) // 2
+    if not count:
+        return PCMQuality(0.0, 0.0, 0.0)
+    samples = struct.unpack(f"<{count}h", pcm[:count * 2])
+    return PCMQuality(
+        pcm16_rms(pcm),
+        sum(abs(s) >= 32000 for s in samples) / count,
+        sum(samples) / count / 32768.0,
+    )
 
 
 class PCMStream:
@@ -240,6 +268,7 @@ class PCMStream:
         before = deque(maxlen=3)
         spoken = []
         silent_frames = 0
+        overloaded_frames = 0
         wait_frames = max(1, round(wait_seconds * 10))
         max_frames = max(1, round(max_seconds * 10))
         while not spoken or len(spoken) < max_frames:
@@ -247,7 +276,11 @@ class PCMStream:
                 self.flush()
                 return b""
             frame = self.read_frame()
-            loud = pcm16_rms(frame) >= threshold
+            level = pcm16_rms(frame)
+            loud = level >= threshold
+            overloaded_frames = overloaded_frames + 1 if level >= 0.75 else 0
+            if overloaded_frames >= 10:
+                return b"".join([*spoken, frame])
             if not spoken:
                 if loud:
                     spoken.extend(before)
@@ -348,8 +381,6 @@ def record_raw_pcm(
 
 def normalize_pcm16(pcm_bytes: bytes, target_rms: float = 0.08, max_gain: float = 15.0) -> bytes:
     """Boost quiet laptop-mic speech cleanly toward Whisper's sweet spot without clipping or amplifying pure silence."""
-    import struct
-
     count = len(pcm_bytes) // 2
     if count == 0:
         return pcm_bytes

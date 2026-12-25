@@ -225,3 +225,25 @@ class ExecutionTests(unittest.TestCase):
                     response = client.post("/api/voice/event", json={"state": "idle", "audio_available": available})
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(client.app.state.voice_status["audio_available"], available)
+
+    def test_voice_recognition_events_do_not_change_agent_task_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = replace(load_config(), data_dir=Path(tmp))
+            report = IntegrityReport(True, True, "manifest.sha256", "a"*64, 7)
+            app = create_app(config, llm_client=ScriptedLLM([]), integrity_report=report)
+            with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+                ws.receive_json()
+                for state in ("transcribing", "thinking", "mic_overloaded"):
+                    response = client.post("/api/voice/event", json={
+                        "state": state, "message": "Voice diagnostic", "audio_available": True})
+                    self.assertEqual(response.status_code, 200)
+                observed = []
+                for _ in range(15):
+                    message = ws.receive_json()
+                    self.assertNotEqual(message.get("type"), "state")
+                    if message.get("type") == "voice_state":
+                        observed.append(message.get("state"))
+                    if len(observed) == 3:
+                        break
+                self.assertEqual(observed, ["transcribing", "thinking", "mic_overloaded"])
+                self.assertEqual(client.app.state.voice_status["message"], "Voice diagnostic")

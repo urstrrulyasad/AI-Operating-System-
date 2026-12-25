@@ -78,10 +78,19 @@ run_report() {
 
   if [[ "$TEST_MIC" -eq 1 ]]; then
     echo ""
-    echo "--- Active Mic Test (3 seconds raw PCM16 -> Whisper) ---"
+    echo "--- Active Mic Test (4 seconds raw PCM16 -> Whisper) ---"
+    echo "Speak clearly now: the quick brown fox jumps over the lazy dog."
     TMP_RAW="$(mktemp /tmp/vdiag_XXXXXX.raw)"
     TMP_WAV="$(mktemp /tmp/vdiag_XXXXXX.wav)"
-    timeout 3 pw-record --raw --rate 16000 --channels 1 --format s16 - > "$TMP_RAW" 2>/dev/null || true
+    # Use the same selected physical source as Vision, rather than accidentally
+    # testing another microphone or monitor. Select a target only if valid.
+    TARGET=$(/opt/vision/venv/bin/python -c 'from vision_voice.prefs import load_voice_prefs; from vision_voice.audio_io import select_best_microphone; print(select_best_microphone(str(load_voice_prefs().get("selected_mic", ""))) or "")' 2>/dev/null || true)
+    if [[ -n "$TARGET" ]]; then
+      echo "Selected microphone: $TARGET"
+      timeout 4 pw-record --raw --rate 16000 --channels 1 --format s16 --target "$TARGET" - > "$TMP_RAW" 2>/dev/null || true
+    else
+      echo "No validated physical microphone selected. Use Sound & Microphone settings."
+    fi
     python3 - "$TMP_RAW" "$TMP_WAV" <<'PY'
 import math, struct, subprocess, sys, wave
 raw_p, wav_p = sys.argv[1], sys.argv[2]
@@ -90,8 +99,14 @@ data = data[: (len(data) // 2) * 2]
 cnt = len(data) // 2
 samples = struct.unpack(f"<{cnt}h", data) if cnt else ()
 rms = (math.sqrt(sum(s * s for s in samples) / cnt) / 32768.0) if cnt else 0.0
-print(f"Captured bytes={len(data)} frames={cnt} rms={rms:.5f}")
-if cnt:
+clipped = (sum(abs(s) >= 32000 for s in samples) / cnt) if cnt else 0.0
+dc = (sum(samples) / cnt / 32768.0) if cnt else 0.0
+print(f"Captured bytes={len(data)} frames={cnt} rms={rms:.5f} clipped={clipped*100:.1f}% dc={dc:.4f}")
+if rms >= .75 or clipped >= .15 or abs(dc) >= .35:
+    print("INPUT OVERLOADED: lower microphone gain or choose another physical input.")
+elif rms < .0005:
+    print("LOW OR SILENT SIGNAL: confirm input device, volume and mute.")
+if cnt and rms < .75 and clipped < .15 and abs(dc) < .35:
     with wave.open(wav_p, "wb") as wf:
         wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(16000); wf.writeframes(data)
     p = subprocess.run(
