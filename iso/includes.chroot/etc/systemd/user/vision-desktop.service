@@ -1,0 +1,17 @@
+[Unit]
+Description=Vision OS Desktop Session Executor
+After=pipewire.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Environment=PATH=/opt/vision/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=VISION_DESKTOP_EXECUTOR=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/vision/venv/bin/python -m vision_daemon.desktop_executor
+Restart=on-failure
+RestartSec=2
+# Applications are launched in independent user scopes.
+MemoryMax=256M
+TasksMax=64
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

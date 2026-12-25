@@ -25,7 +25,7 @@ export function useVisionWS() {
     enabled: true,
     state: 'idle',
     wake_word: 'hey vision',
-    audio_available: true,
+    audio_available: false,
     muted: false,
   });
   const [stats, setStats] = useState<SystemStats | null>(null);
@@ -116,7 +116,7 @@ export function useVisionWS() {
                 ...prev,
                 state: msg.state ?? prev.state,
                 muted: typeof msg.muted === 'boolean' ? msg.muted : prev.muted,
-                audio_available: msg.state === 'audio_unavailable' ? false : prev.audio_available,
+                audio_available: typeof msg.audio_available === 'boolean' ? msg.audio_available : msg.state === 'audio_unavailable' ? false : prev.audio_available,
               }));
               break;
             case 'user_message':
@@ -248,14 +248,10 @@ export function useVisionWS() {
   }, []);
 
   const toggleMute = useCallback(() => {
-    setVoice((prev) => {
-      const next = !prev.muted;
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: 'voice_mute', muted: next }));
-      }
-      return { ...prev, muted: next };
-    });
-  }, []);
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'voice_mute', muted: !voice.muted }));
+    }
+  }, [voice.muted]);
 
   return {
     connected,

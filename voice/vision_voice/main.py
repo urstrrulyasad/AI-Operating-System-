@@ -3,7 +3,7 @@
 Implements an explicit 15-state voice machine with:
 - Single-instance lock (prevents duplicate competing mic readers)
 - Bounded readiness checks for PipeWire, WirePlumber & Vision Core
-- Ring-buffer pre-roll (1.0 s) so wake words never split across chunk boundaries
+- Continuous bounded PCM buffer with speech endpoints and pre-roll
 - Echo suppression cooldown after TTS playback (prevents self-triggering)
 - Adaptive ambient noise floor & per-user mic/speaker selection
 - Exponential backoff recovery on audio/daemon failures
@@ -26,13 +26,14 @@ from pathlib import Path
 import httpx
 
 from .audio_io import (
+    PCMStream,
     get_source_state,
     pipewire_socket_available,
     probe_audio,
     record_clip,
     select_best_microphone,
 )
-from .prefs import load_voice_prefs, redact_log_text, write_voice_status
+from .prefs import load_voice_prefs, redact_log_text, save_voice_prefs, write_voice_status
 from .stt import WhisperSTT
 from .tts import PiperTTS
 from .wake import (
@@ -45,9 +46,6 @@ from .wake import (
 )
 
 DEFAULT_CONFIG = Path("/usr/share/vision/model.toml")
-PTT_TRIGGER_PATH = Path("/run/vision/ptt.trigger")
-PENDING_TASK_TTL_SECONDS = 60.0
-PREROLL_SECONDS = 1.0
 ECHO_COOLDOWN_SECONDS = 0.65
 
 _SAFE_LOCKED_RE = re.compile(
@@ -114,6 +112,17 @@ def is_screen_locked() -> bool:
         return False
 
 
+def desktop_session_active() -> bool:
+    """Only the active local session may listen or dispatch in installed Vision OS."""
+    if os.environ.get("VISION_DESKTOP_SESSION") != "1":
+        return True
+    try:
+        from vision_daemon.desktop_executor import session_unlocked
+        return session_unlocked()
+    except (ImportError, OSError):
+        return False
+
+
 def is_safe_locked_command(command: str) -> bool:
     """Allow only non-sensitive read-only/audio controls while the screen is locked."""
     cleaned = command.strip().rstrip(".!?").strip()
@@ -121,12 +130,8 @@ def is_safe_locked_command(command: str) -> bool:
 
 
 def _ptt_trigger_paths() -> list[Path]:
-    paths = [PTT_TRIGGER_PATH]
-    xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg_rt:
-        paths.append(Path(xdg_rt) / "vision-ptt.trigger")
-    paths.append(Path("/tmp/vision-ptt.trigger"))
-    return paths
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    return [Path(runtime) / "vision-ptt.trigger"] if runtime else []
 
 
 def _load_voice_cfg() -> tuple[dict, str]:
@@ -169,71 +174,35 @@ def _rss_mb() -> float:
     return 0.0
 
 
-_ALLOWED_DELEGATE_BINS = frozenset(
-    {
-        "foot", "thunar", "chromium", "subl", "mousepad", "gnome-calculator",
-        "htop", "pavucontrol", "vlc", "evince", "ristretto", "gnome-system-monitor",
-        "xfce4-appfinder", "gparted", "xarchiver", "wdisplays", "wcm",
-        "vision-control-center", "vision-store", "vision-learning-center",
-        "nm-connection-editor", "blueman-manager", "orca",
-    }
-)
-
-
-def _execute_desktop_delegate(delegate: object) -> bool:
-    """Safely launch a daemon-delegated allowlisted GUI app inside the active user's Wayland session."""
-    if not isinstance(delegate, dict):
-        return False
-    kind = str(delegate.get("kind", ""))
-    argv = delegate.get("argv")
-    if kind not in {"allowlisted_app", "discovered_app", "install_terminal"}:
-        return False
-    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
-        return False
-    exe_name = Path(argv[0]).name.lower()
-    # Strictly prohibit shell/privilege-escalation binaries on delegated launches.
-    if exe_name in {"sh", "bash", "dash", "zsh", "sudo", "pkexec", "su", "doas", "env", "eval"}:
-        return False
-    if kind == "allowlisted_app" and exe_name not in _ALLOWED_DELEGATE_BINS:
-        return False
-    if kind == "install_terminal" and (exe_name != "foot" or "/usr/local/lib/vision/install-app-with-retry.sh" not in argv):
-        return False
-    resolved = argv[0] if (os.path.isabs(argv[0]) and os.access(argv[0], os.X_OK)) else shutil.which(argv[0])
-    if not resolved:
-        return False
-    launch_argv = [resolved, *argv[1:]]
-    # Use systemd-run --user --scope when available so launched apps (foot/chromium/etc.)
-    # escape vision-voice's 512M cgroup and survive voice service restarts cleanly.
-    if os.name != "nt" and shutil.which("systemd-run"):
-        launch_argv = ["systemd-run", "--user", "--scope", "--quiet", "--", *launch_argv]
-    try:
-        subprocess.Popen(
-            launch_argv,
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        return True
-    except OSError:
-        return False
-
-
 def _daemon_reachable(daemon_url: str) -> bool:
     try:
         with httpx.Client(timeout=2.0, trust_env=False) as client:
-            return client.get(f"{daemon_url}/api/verify").status_code == 200
+            response = client.get(f"{daemon_url}/api/verify")
+            response.raise_for_status()
+            data = response.json()
+            return data.get("verified") is True or data.get("enforced") is False
     except Exception:
         return False
 
 
-def _post_event(daemon_url: str, hud_state: str, transcript: str | None = None, message: str | None = None) -> None:
+def _voice_paused(daemon_url: str) -> bool:
+    """A failed or malformed privacy-control request means no capture."""
+    try:
+        with httpx.Client(timeout=1.0, trust_env=False) as client:
+            response = client.get(f"{daemon_url}/api/voice/control")
+            response.raise_for_status()
+            return response.json().get("muted") is not False
+    except Exception:
+        return True
+
+
+def _post_event(daemon_url: str, hud_state: str, transcript: str | None = None,
+                message: str | None = None, audio_available: bool | None = None) -> None:
     try:
         with httpx.Client(timeout=2.0, trust_env=False) as client:
             client.post(
                 f"{daemon_url}/api/voice/event",
-                json={"state": hud_state, "transcript": transcript, "message": message},
+                json={"state": hud_state, "transcript": transcript, "message": message, "audio_available": audio_available},
             )
     except Exception:
         pass
@@ -281,10 +250,11 @@ def main() -> int:
         fallback_bin=cfg.get("tts_fallback", "espeak-ng"),
     )
     noise_floor = AdaptiveNoiseFloor(base_threshold=0.0015)
-    preroll_bytes = int(sample_rate * 2 * PREROLL_SECONDS)
-    preroll_pcm = b""
+    stream: PCMStream | None = None
     backoff_sec = 2.0
     last_spoken_end = 0.0
+    last_privacy_check = -10.0
+    privacy_paused = True
 
     diag: dict[str, object] = {
         "state": VoiceState.INITIALIZING.value,
@@ -314,12 +284,53 @@ def main() -> int:
         diag["rss_mb"] = _rss_mb()
         write_voice_status(diag)
         hud_st = _STATE_TO_HUD.get(st, "idle")
-        _post_event(daemon_url, hud_st, transcript=transcript, message=message)
+        available = (bool(diag["pipewire_ok"]) and bool(diag["whisper_ok"])
+                     and bool(diag["daemon_ok"]) and not bool(diag["mic_muted"])
+                     and st not in {VoiceState.AUDIO_UNAVAILABLE, VoiceState.INITIALIZING, VoiceState.RECOVERING})
+        _post_event(daemon_url, hud_st, transcript=transcript, message=message, audio_available=available)
 
     set_state(VoiceState.INITIALIZING, message="Initializing voice subsystem...")
 
-    pending_unlocked_cmd: str | None = None
-    pending_unlocked_at = 0.0
+    def close_stream() -> None:
+        nonlocal stream
+        if stream is not None:
+            stream.close()
+            stream = None
+
+    def speak(text: str) -> None:
+        nonlocal last_spoken_end
+        # Do not record our own TTS into the wake buffer.
+        close_stream()
+        count = tts.speak(text)
+        if not count:
+            diag["last_error"] = "Speech playback failed."
+        last_spoken_end = time.monotonic()
+
+    def paused(force: bool = False) -> bool:
+        nonlocal last_privacy_check, privacy_paused
+        now = time.monotonic()
+        if force or now - last_privacy_check >= 0.5:
+            privacy_paused = (_voice_paused(daemon_url) or not desktop_session_active()
+                              or not load_voice_prefs().get("enabled", True))
+            last_privacy_check = time.monotonic()
+        return stop_requested or privacy_paused
+
+    def capture(seconds: float, target: str | None, threshold: float):
+        nonlocal stream
+        if paused():
+            close_stream()
+            return None, b""
+        if stream is None or stream.closed or stream.target != target:
+            close_stream()
+            stream = PCMStream(caps, sample_rate, target)
+        wav, raw = record_clip(seconds, caps, sample_rate=sample_rate, target=target,
+                               stream=stream, threshold=threshold, cancelled=paused)
+        if paused():
+            close_stream()
+            if wav:
+                wav.unlink(missing_ok=True)
+            return None, b""
+        return wav, raw
 
     try:
         while not stop_requested:
@@ -327,9 +338,17 @@ def main() -> int:
             diag["selected_speaker"] = str(prefs.get("selected_speaker", "")) or "default"
 
             if not prefs.get("enabled", True):
+                close_stream()
                 if diag["state"] != VoiceState.DISABLED.value:
                     set_state(VoiceState.DISABLED, message="Voice assistant disabled in Settings.")
                 time.sleep(2.0)
+                continue
+
+            if not desktop_session_active():
+                close_stream()
+                if diag["state"] != VoiceState.DISABLED.value:
+                    set_state(VoiceState.DISABLED, message="Waiting for an active unlocked desktop session.")
+                time.sleep(1)
                 continue
 
             # Refresh PipeWire & Vision Core readiness without blind sleep loops
@@ -338,8 +357,24 @@ def main() -> int:
             daemon_ok = _daemon_reachable(daemon_url)
             diag["pipewire_ok"] = pw_ok
             diag["daemon_ok"] = daemon_ok
+            diag["whisper_ok"] = stt.available()
+            if not daemon_ok or not diag["whisper_ok"]:
+                close_stream()
+                diag["last_error"] = "Vision Core unavailable or speech recognition model missing."
+                set_state(VoiceState.RECOVERING, message=str(diag["last_error"]))
+                time.sleep(backoff_sec)
+                backoff_sec = min(15.0, backoff_sec * 1.5)
+                continue
+
+            if paused(force=True):
+                close_stream()
+                if diag["state"] != VoiceState.MICROPHONE_MUTED.value:
+                    set_state(VoiceState.MICROPHONE_MUTED, message="Microphone paused by Vision privacy control.")
+                time.sleep(0.3)
+                continue
 
             if not caps.can_record:
+                close_stream()
                 diag["last_error"] = "No physical audio capture device detected."
                 if diag["state"] != VoiceState.AUDIO_UNAVAILABLE.value:
                     _log(str(diag["last_error"]))
@@ -351,10 +386,11 @@ def main() -> int:
             # Discover & validate physical mic (never select a *.monitor loopback source)
             mic_target = select_best_microphone(str(prefs.get("selected_mic", "")))
             diag["selected_mic"] = mic_target or "default"
-            mic_ok, mic_muted, _ = get_source_state(mic_target)
+            mic_ok, mic_muted, source_status = get_source_state(mic_target) if mic_target else (False, False, "No physical microphone selected.")
             diag["mic_muted"] = mic_muted
             if not mic_ok:
-                diag["last_error"] = "Default microphone unavailable."
+                close_stream()
+                diag["last_error"] = source_status
                 if diag["state"] != VoiceState.AUDIO_UNAVAILABLE.value:
                     _log(str(diag["last_error"]))
                     set_state(VoiceState.AUDIO_UNAVAILABLE, message=str(diag["last_error"]))
@@ -364,11 +400,20 @@ def main() -> int:
 
             # Hardware/software mic mute respected strictly
             if mic_muted:
-                preroll_pcm = b""
+                close_stream()
                 if diag["state"] != VoiceState.MICROPHONE_MUTED.value:
                     _log("microphone muted — pausing wake-word capture")
                     set_state(VoiceState.MICROPHONE_MUTED, message="Microphone is muted.")
                 time.sleep(1.5)
+                continue
+
+            is_ptt = any(consume_ptt_trigger(p) for p in _ptt_trigger_paths())
+            wake_enabled = bool(prefs.get("wake_enabled", True))
+            if not is_ptt and not wake_enabled:
+                close_stream()
+                if diag["state"] != VoiceState.DISABLED.value:
+                    set_state(VoiceState.DISABLED, message="Wake-word listening disabled; push-to-talk available.")
+                time.sleep(0.3)
                 continue
 
             # Transition cleanly into READY -> LISTENING_FOR_WAKE_WORD
@@ -384,72 +429,36 @@ def main() -> int:
                 _log(f"voice online (mic={diag['selected_mic']}, stt={stt.available()}, daemon={daemon_ok})")
                 set_state(VoiceState.READY)
 
-            # Resume queued task ONLY after normal unlock (never voice auto-unlock!)
-            if pending_unlocked_cmd is not None:
-                if time.monotonic() - pending_unlocked_at > PENDING_TASK_TTL_SECONDS:
-                    pending_unlocked_cmd = None
-                elif not is_screen_locked():
-                    cmd_resume = pending_unlocked_cmd
-                    pending_unlocked_cmd = None
-                    set_state(VoiceState.THINKING, transcript=cmd_resume)
-                    try:
-                        with httpx.Client(timeout=90.0, trust_env=False) as client:
-                            resp = client.post(f"{daemon_url}/api/ask", json={"text": cmd_resume, "source": "voice"})
-                            reply = str(resp.json().get("reply", "")).strip()
-                    except Exception as exc:
-                        reply = ""
-                        diag["last_error"] = str(exc)
-                    if reply and prefs.get("always_speak", True) and tts.available():
-                        set_state(VoiceState.SPEAKING)
-                        tts.speak(reply)
-                        last_spoken_end = time.monotonic()
-                        preroll_pcm = b""
-                    set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
-                    continue
-
-            is_ptt = any(consume_ptt_trigger(p) for p in _ptt_trigger_paths())
-            wake_enabled = bool(prefs.get("wake_enabled", True))
-            if not is_ptt and not wake_enabled:
-                time.sleep(0.3)
-                continue
-
             # Echo suppression cooldown right after TTS playback finishes
             if not is_ptt and (time.monotonic() - last_spoken_end) < ECHO_COOLDOWN_SECONDS:
                 time.sleep(0.15)
                 continue
 
             try:
+                user_sens = float(prefs.get("mic_sensitivity", 0.0015))
+                eff_threshold = noise_floor.threshold(user_sens)
                 if is_ptt:
                     tts.interrupt()
-                    preroll_pcm = b""
+                    close_stream()
                     set_state(VoiceState.LISTENING_FOR_COMMAND, message="Push-to-talk listening...")
-                    wav, raw_pcm = record_clip(6.0, caps, sample_rate=sample_rate, target=mic_target)
+                    wav, raw_pcm = capture(6.0, mic_target, max(0.0005, user_sens * 0.6))
                 else:
                     if diag["state"] != VoiceState.LISTENING_FOR_WAKE_WORD.value:
                         set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
-                    wav, raw_pcm = record_clip(
-                        3.0, caps, sample_rate=sample_rate, target=mic_target, preroll_pcm=preroll_pcm
-                    )
-                    # Keep trailing 1.0 s of current clip as pre-roll for the next chunk
-                    if raw_pcm:
-                        preroll_pcm = raw_pcm[-preroll_bytes:]
+                    wav, raw_pcm = capture(3.0, mic_target, eff_threshold)
 
                 if not wav:
-                    diag["last_error"] = "Audio capture returned empty stream."
-                    set_state(VoiceState.RECOVERING, message="Recovering audio stream...")
-                    time.sleep(backoff_sec)
-                    backoff_sec = min(15.0, backoff_sec * 1.5)
+                    # A quiet room is normal, not a crashed microphone.
+                    diag["last_rms"] = 0.0
+                    set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                     continue
 
+                if not is_ptt and any(consume_ptt_trigger(p) for p in _ptt_trigger_paths()):
+                    is_ptt = True
                 rms = pcm16_rms(raw_pcm)
                 diag["last_rms"] = round(rms, 5)
-                user_sens = float(prefs.get("mic_sensitivity", 0.0015))
-                eff_threshold = noise_floor.threshold(user_sens)
 
                 try:
-                    if not is_ptt and rms < eff_threshold:
-                        noise_floor.update(rms)
-                        continue
                     set_state(VoiceState.TRANSCRIBING)
                     t0 = time.monotonic()
                     transcript = strip_whisper_noise(stt.transcribe(wav))
@@ -461,14 +470,12 @@ def main() -> int:
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                     continue
 
-                diag["last_transcript"] = transcript
-                _log(f"heard ({stt_ms}ms, rms={rms:.4f}, ptt={is_ptt}): {transcript!r}")
 
                 if is_ptt:
                     command = transcript
                 else:
                     wsens = str(prefs.get("wake_sensitivity", "normal"))
-                    allow_short = bool(prefs.get("allow_short_wake", True))
+                    allow_short = bool(prefs.get("allow_short_wake", False))
                     matched, command = match_wake_word(
                         transcript,
                         wake_word,
@@ -480,104 +487,108 @@ def main() -> int:
                         continue
                     diag["last_wake_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                     set_state(VoiceState.WAKE_WORD_DETECTED, transcript=transcript, message="Wake word detected.")
-                    preroll_pcm = b""
 
                     if not command:
-                        if tts.available() and prefs.get("always_speak", True):
-                            set_state(VoiceState.SPEAKING, message="I'm listening.")
-                            tts.speak("I'm listening.")
-                            last_spoken_end = time.monotonic()
                         set_state(VoiceState.LISTENING_FOR_COMMAND, message="Listening for command...")
-                        follow, follow_pcm = record_clip(6.0, caps, sample_rate=sample_rate, target=mic_target)
+                        # Visual acknowledgement keeps speech recorded during Whisper inference.
+                        # Do not play TTS before the follow-up capture (which would mask speech).
+                        follow, follow_pcm = capture(6.0, mic_target, max(0.0005, user_sens * 0.6))
                         if not follow:
                             set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                             continue
                         try:
                             follow_rms = pcm16_rms(follow_pcm)
                             diag["last_rms"] = round(follow_rms, 5)
-                            if follow_rms < max(0.0008, user_sens * 0.6):
-                                _log("follow-up clip was silent; returning to wake-word mode")
-                                set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
-                                continue
                             set_state(VoiceState.TRANSCRIBING)
                             t0 = time.monotonic()
                             command = strip_whisper_noise(stt.transcribe(follow))
                             stt_ms = int((time.monotonic() - t0) * 1000)
-                            diag["last_transcript"] = command
-                            _log(f"follow-up ({stt_ms}ms, rms={follow_rms:.4f}): {command!r}")
+                            diag["last_transcript"] = redact_log_text(command)
+                            _log(f"follow-up ({stt_ms}ms, rms={follow_rms:.4f})")
                         finally:
                             follow.unlink(missing_ok=True)
                         if not command:
                             set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                             continue
 
-                # Explicit "stop listening" voice command
+                diag["last_transcript"] = redact_log_text(command)
+                # Do not execute audio captured before a mute/device switch.
+                current_prefs = load_voice_prefs()
+                current_ok, current_muted, _ = get_source_state(mic_target)
+                if (paused(force=True) or not current_prefs.get("enabled", True) or not current_ok or current_muted
+                        or select_best_microphone(str(current_prefs.get("selected_mic", ""))) != mic_target
+                        or (not is_ptt and not current_prefs.get("wake_enabled", True))):
+                    close_stream()
+                    continue
                 if re.fullmatch(r"(?:stop\s+listening|go\s+to\s+sleep|cancel)", command.strip().lower().rstrip(".!?")):
+                    if command.strip().lower().rstrip(".!?") != "cancel":
+                        prefs["wake_enabled"] = False
+                        save_voice_prefs(prefs)
+                    close_stream()
                     set_state(VoiceState.INTERRUPTED)
                     if prefs.get("always_speak", True) and tts.available():
                         set_state(VoiceState.SPEAKING)
-                        tts.speak("Okay, standing by.")
-                        last_spoken_end = time.monotonic()
-                    preroll_pcm = b""
-                    set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
+                        speak("Okay, standing by.")
+                    set_state(VoiceState.LISTENING_FOR_WAKE_WORD if prefs.get("wake_enabled") else VoiceState.DISABLED)
                     continue
 
-                # Security: NEVER auto-unlock lock screen from unauthenticated voice.
-                if is_screen_locked() and not is_safe_locked_command(command):
-                    pending_unlocked_cmd = command
-                    pending_unlocked_at = time.monotonic()
+                if not desktop_session_active() or is_screen_locked():
+                    close_stream()
                     if tts.available() and prefs.get("always_speak", True):
                         set_state(VoiceState.SPEAKING)
-                        tts.speak("Please unlock the screen first, and I will continue your task right away.")
-                        last_spoken_end = time.monotonic()
-                    preroll_pcm = b""
+                        speak("Please unlock the screen and repeat your command.")
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                     continue
 
+                close_stream()
                 set_state(VoiceState.THINKING, transcript=command)
                 if prefs.get("speak_progress", True) and tts.available():
                     set_state(VoiceState.SPEAKING, transcript=command)
-                    tts.speak("Got it. Working on that now.")
+                    speak("Got it. Working on that now.")
                     last_spoken_end = time.monotonic()
                     set_state(VoiceState.THINKING, transcript=command)
 
+                if paused(force=True):
+                    continue
+
                 t1 = time.monotonic()
-                with httpx.Client(timeout=90.0, trust_env=False) as client:
+                with httpx.Client(timeout=httpx.Timeout(600.0, connect=3.0), trust_env=False) as client:
                     resp = client.post(f"{daemon_url}/api/ask", json={"text": command, "source": "voice"})
                     data = resp.json()
-                reply = str(data.get("reply", "")).strip()
-                if data.get("desktop_delegate"):
-                    if _execute_desktop_delegate(data["desktop_delegate"]):
-                        _log(f"launched delegated GUI app: {data['desktop_delegate'].get('kind')}")
+                reply = str(data.get("reply") or data.get("detail") or "").strip()
+                if resp.status_code >= 400 or not data.get("ok"):
+                    reply = reply or "I could not complete that task."
                 agent_info = data.get("agent") or {}
                 agent_name = str(agent_info.get("name", "")).strip()
                 llm_ms = int((time.monotonic() - t1) * 1000)
-                diag["last_result"] = reply[:240]
-                _log(f"turn: stt={stt_ms}ms llm={llm_ms}ms agent={agent_name!r} cmd={command!r}")
+                diag["last_result"] = redact_log_text(reply)[:240]
+                _log(f"turn: stt={stt_ms}ms llm={llm_ms}ms agent={agent_name!r} outcome={data.get('task_status', 'unknown')}")
 
                 if prefs.get("always_speak", True) and tts.available():
-                    spoken = reply or "Task complete."
+                    spoken = reply or "I could not verify the task result."
                     if agent_name and agent_name != "Vision Core" and prefs.get("speak_progress", True):
                         spoken = f"Handled by {agent_name}. {spoken}"
                     set_state(VoiceState.SPEAKING, transcript=command)
                     t2 = time.monotonic()
-                    tts.speak(spoken)
+                    speak(spoken)
                     last_spoken_end = time.monotonic()
                     _log(f"tts={int((time.monotonic() - t2) * 1000)}ms")
 
-                preroll_pcm = b""
+                close_stream()
                 backoff_sec = 2.0
                 set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
 
             except KeyboardInterrupt:
                 break
             except Exception as exc:
+                close_stream()
                 diag["last_error"] = redact_log_text(str(exc))[:240]
                 _log(f"warning: {exc}")
                 set_state(VoiceState.RECOVERING, message="Recovering voice pipeline...")
                 time.sleep(backoff_sec)
                 backoff_sec = min(15.0, backoff_sec * 1.5)
     finally:
+        close_stream()
         set_state(VoiceState.DISABLED)
         try:
             lock_fh.close()

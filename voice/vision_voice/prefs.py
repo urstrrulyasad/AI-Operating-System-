@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -13,7 +15,7 @@ VOICE_PREFS_PATH = Path.home() / ".config" / "vision-voice.json"
 DEFAULT_PREFS: dict[str, Any] = {
     "enabled": True,
     "wake_enabled": True,
-    "allow_short_wake": True,
+    "allow_short_wake": False,
     "gender": "male",
     "always_speak": True,
     "speak_progress": True,
@@ -34,12 +36,43 @@ def redact_log_text(text: str) -> str:
     return _SECRET_RE.sub(r"\1=[REDACTED]", text)
 
 
+def private_runtime_dir() -> Path:
+    """Use the user's private runtime directory, never shared /tmp filenames."""
+    def usable(path: Path) -> bool:
+        try:
+            info = path.lstat()
+            return (stat.S_ISDIR(info.st_mode)
+                    and (not hasattr(os, "getuid") or info.st_uid == os.getuid())
+                    and (os.name == "nt" or not (info.st_mode & 0o077)))
+        except OSError:
+            return False
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg and usable(Path(xdg)):
+        return Path(xdg)
+    fallback = Path.home() / ".cache" / "vision-voice"
+    fallback.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not usable(fallback):
+        raise OSError("Voice runtime directory must be private and owned by the current user")
+    return fallback
+
+
 def runtime_status_path() -> Path:
-    xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg_rt and Path(xdg_rt).is_dir():
-        return Path(xdg_rt) / "vision-voice-status.json"
-    uid = os.getuid() if hasattr(os, "getuid") else "user"
-    return Path("/tmp") / f"vision-voice-status-{uid}.json"
+    return private_runtime_dir() / "vision-voice-status.json"
+
+
+def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
+    """Unique 0600 temporary file prevents symlink races and partial writes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+            tmp = Path(handle.name)
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+        tmp.replace(path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def load_voice_prefs(prefs_path: Path | None = None) -> dict[str, Any]:
@@ -54,7 +87,7 @@ def load_voice_prefs(prefs_path: Path | None = None) -> dict[str, Any]:
             return prefs
         prefs["enabled"] = bool(raw.get("enabled", True))
         prefs["wake_enabled"] = bool(raw.get("wake_enabled", True))
-        prefs["allow_short_wake"] = bool(raw.get("allow_short_wake", True))
+        prefs["allow_short_wake"] = bool(raw.get("allow_short_wake", False))
         gender = str(raw.get("gender", "male")).strip().lower()
         prefs["gender"] = "female" if gender == "female" else "male"
         prefs["always_speak"] = bool(raw.get("always_speak", True))
@@ -78,30 +111,15 @@ def save_voice_prefs(prefs: dict[str, Any], prefs_path: Path | None = None) -> P
     path = prefs_path or VOICE_PREFS_PATH
     merged = dict(DEFAULT_PREFS)
     merged.update(prefs)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    tmp.replace(path)
+    _atomic_json(path, merged)
     return path
 
 
 def write_voice_status(status: dict[str, Any], path: Path | None = None) -> None:
     """Write live runtime voice diagnostics JSON atomically (0600)."""
-    target = path or runtime_status_path()
     payload = dict(status)
     payload["updated_at"] = round(time.time(), 2)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        tmp.replace(target)
+        _atomic_json(path or runtime_status_path(), payload)
     except OSError:
         pass

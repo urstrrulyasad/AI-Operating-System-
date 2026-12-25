@@ -26,6 +26,8 @@ systemctl --user start pipewire.socket pipewire-pulse.socket pipewire wireplumbe
   wireplumber &
 )
 
+systemctl --user restart vision-desktop.service vision-voice.service
+
 # Polkit authentication agent so GUI apps can prompt for admin privileges
 if command -v lxpolkit >/dev/null 2>&1; then
   lxpolkit &

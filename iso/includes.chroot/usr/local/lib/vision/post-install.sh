@@ -8,6 +8,8 @@ echo "[vision-post-install] Configuring installed Vision OS system..."
 
 # 1. Ensure sealed `vision` daemon account exists for AI services
 id vision >/dev/null 2>&1 || useradd -r -m -s /usr/sbin/nologin -G audio,video,netdev vision || true
+getent group vision-desktop >/dev/null || groupadd --system vision-desktop
+usermod -aG vision-desktop vision
 mkdir -p /var/lib/vision /run/vision
 chown -R vision:vision /var/lib/vision
 
@@ -15,6 +17,7 @@ chown -R vision:vision /var/lib/vision
 TARGET_USER="$(awk -F: '$3 >= 1000 && $3 < 65534 && $1 != "vision" && $1 != "nobody" { print $1; exit }' /etc/passwd || true)"
 if [ -n "${TARGET_USER}" ]; then
   echo "[vision-post-install] Configuring desktop session for user: ${TARGET_USER}"
+  usermod -aG vision-desktop "${TARGET_USER}"
   usermod -aG audio,video,netdev,sudo,plugdev,render,input "${TARGET_USER}" 2>/dev/null || \
     usermod -aG audio,video,netdev,sudo,plugdev "${TARGET_USER}" || true
 

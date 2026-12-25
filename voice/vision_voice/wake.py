@@ -10,6 +10,8 @@ import wave
 from collections import deque
 from pathlib import Path
 
+from .prefs import private_runtime_dir
+
 _WHISPER_NOISE_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)")
 
 # Words that contain 'vision' as a suffix/substring and must NEVER trigger wake-word detection.
@@ -100,45 +102,24 @@ def match_wake_word(
     blocking substring false positives (television, revision, division, supervision, etc.).
     """
     denoise = strip_whisper_noise(transcript)
-    cleaned = re.sub(r"[^a-z0-9\s]", " ", denoise.lower())
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    target = re.sub(r"\s+", " ", wake_word.lower().strip())
-    if not target or not cleaned:
+    if not denoise or not wake_word.strip():
         return False, denoise
-
-    tokens = cleaned.split()
-    if any(tok in _FALSE_POSITIVE_WORDS for tok in tokens) and "hey vision" not in cleaned and "hi vision" not in cleaned:
-        return False, denoise
-
-    if cleaned == target:
-        return True, ""
-    if cleaned.startswith(target + " "):
-        return True, cleaned[len(target) :].strip()
-
-    # Exact & phonetic wake-word prefixes
-    alt_patterns = [
-        r"^(?:he?y|hi|ok(?:ay)?)\s+(?:vision|vishun|vizion|vishan)\b\s*",
-    ]
-    if sensitivity == "high":
-        alt_patterns.append(r"^(?:a|he|eh)\s+(?:vision|vishun|vizion)\b\s*")
+    # Match only the activation prefix (or short conversational filler).
+    # The remainder is original text, not lowercase/punctuation-stripped tokens.
+    sep = r"[\s,!.?:;\-]+"
+    target = sep.join(re.escape(token) for token in wake_word.split())
+    variants = [target, r"(?:he?y|hi|ok(?:ay)?)" + sep + r"(?:vision|vishun|vizion|vishan)"]
+    if sensitivity == "high" and not strict:
+        variants.append(r"(?:a|he|eh)" + sep + r"(?:vision|vishun|vizion)")
     if not strict:
-        alt_patterns.extend(
-            [
-                r"^(?:hey|hay|hi)\s+(?:mission|fishing|physician)\b\s*" if sensitivity == "high" else r"^(?:hey|hay)\s+mission\b\s*",
-                r"^(?:vision|vishun|vizion)\b\s*",
-            ]
-        )
-    for pat in alt_patterns:
-        m = re.match(pat, cleaned)
-        if m:
-            return True, cleaned[m.end() :].strip()
-
-    # Also allow "hey vision" appearing mid-sentence after short filler ("um hey vision open browser").
-    if sensitivity != "strict":
-        mid = re.search(r"\b(?:he?y|hi|ok(?:ay)?)\s+(?:vision|vishun|vizion)\b\s*", cleaned)
-        if mid:
-            return True, cleaned[mid.end() :].strip()
-
+        variants.append(r"(?:hey|hay)" + sep + r"mission" if sensitivity != "high"
+                        else r"(?:hey|hay|hi)" + sep + r"(?:mission|fishing|physician)")
+        variants.append(r"(?:vision|vishun|vizion)")
+    prefix = r"^(?:(?:um|uh|well)" + sep + r")?" if sensitivity != "strict" else r"^"
+    for variant in variants:
+        match = re.match(prefix + "(?:" + variant + r")(?=$|[\s,!.?:;\-])", denoise, re.I)
+        if match:
+            return True, denoise[match.end():].lstrip(" ,.!?:;-")
     return False, denoise
 
 
@@ -155,14 +136,12 @@ def consume_ptt_trigger(trigger_path: Path) -> bool:
 
 def acquire_instance_lock(lock_path: Path | None = None):
     """Acquire a non-blocking per-user singleton lock. Returns file handle or None if already running."""
-    if lock_path is None:
-        xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
-        base = Path(xdg_rt) if xdg_rt and Path(xdg_rt).is_dir() else Path("/tmp")
-        uid = os.getuid() if hasattr(os, "getuid") else "user"
-        lock_path = base / f"vision-voice-{uid}.lock"
     try:
+        if lock_path is None:
+            lock_path = private_runtime_dir() / "vision-voice.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fh = lock_path.open("a+", encoding="utf-8")
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        fh = os.fdopen(fd, "r+", encoding="utf-8")
         try:
             import fcntl
 

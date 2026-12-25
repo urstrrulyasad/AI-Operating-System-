@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -141,31 +142,26 @@ def launch_install_terminal(plan: InstallPlan, *, wait_seconds: float = 180.0) -
 
     env, has_display = resolve_desktop_env()
     if not has_display:
-        return {
-            "ok": True,
-            "launched_terminal": True,
-            "app": plan.display_name,
-            "apt_pkg": plan.apt_pkg,
-            "flatpak_id": plan.flatpak_id,
-            "status_file": status_file,
-            "desktop_delegate": {"kind": "install_terminal", "argv": cmd},
-            "summary": (
-                f"Opening Terminal to install {plan.display_name}. "
-                "If an error occurs, Vision will announce the error and retry with a safe fallback."
-            ),
-        }
+        Path(status_file).unlink(missing_ok=True)
+        return {"ok": False, "error": "No active desktop display."}
+    if env.get("VISION_DESKTOP_EXECUTOR") == "1" and shutil.which("systemd-run"):
+        cmd = ["systemd-run", "--user", "--scope", "--quiet", "--", *cmd]
     try:
-        subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(0.5)
+        if proc.poll() not in (None, 0):
+            Path(status_file).unlink(missing_ok=True)
+            return {"ok": False, "error": f"Installer terminal exited immediately (code {proc.returncode})."}
         return {
             "ok": True,
             "launched_terminal": True,
+            "pending": True,
             "app": plan.display_name,
             "apt_pkg": plan.apt_pkg,
             "flatpak_id": plan.flatpak_id,
             "status_file": status_file,
             "summary": (
-                f"Opened Terminal to install {plan.display_name}. "
-                "If an error occurs, Vision will announce the error and automatically retry with a safe fallback."
+                f"Installer opened for {plan.display_name}; installation is not yet verified."
             ),
         }
     except Exception as exc:

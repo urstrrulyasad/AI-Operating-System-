@@ -97,13 +97,13 @@ def route_os_intent(user_text: str) -> dict[str, Any] | None:
         return _call("system_volume", {"action": "up"}, "Increase audio volume")
     if re.fullmatch(r"(?:volume\s+down|(?:turn|lower|decrease|reduce)\s+(?:the\s+)?(?:volume|sound)(?:\s+down)?|make\s+it\s+quieter|quieter)", low):
         return _call("system_volume", {"action": "down"}, "Decrease audio volume")
-    m = re.match(r"^(?:set|change|put)?\s*(?:the\s+)?(?:volume|sound)(?:\s+to)?\s+(\d{1,3})\s*%?$", low)
+    m = re.match(r"^(?:set|change|put)?\s*(?:the\s+)?(?:volume|sound)(?:\s+to)?\s+(\d{1,3})\s*(?:%|percent|per\s+cent)?$", low)
     if m:
         lvl = max(0, min(100, int(m.group(1))))
         return _call("system_volume", {"action": "set", "level": lvl}, f"Set volume to {lvl}%")
 
     # 5. Brightness control
-    m = re.match(r"^(?:set|change|adjust|lower|dim)?\s*(?:the\s+|screen\s+)?brightness(?:\s+to)?\s+(\d{1,3})\s*%?$", low)
+    m = re.match(r"^(?:set|change|adjust|lower|dim)?\s*(?:the\s+|screen\s+)?brightness(?:\s+to)?\s+(\d{1,3})\s*(?:%|percent|per\s+cent)?$", low)
     if m:
         lvl = max(5, min(100, int(m.group(1))))
         return _call("system_brightness", {"level": lvl}, f"Set brightness to {lvl}%")
@@ -173,6 +173,27 @@ def route_os_intent(user_text: str) -> dict[str, Any] | None:
     return None
 
 
+def route_app_sequence(user_text: str, max_steps: int = 5) -> list[dict[str, Any]]:
+    """Resolve conjunctive, allowlisted app launches only, or abstain entirely."""
+    if len(user_text) > 200 or _DISALLOWED_RE.search(user_text):
+        return []
+    text = _strip_polite_prefix(user_text)
+    parts = re.split(r"\s+and\s+", text, flags=re.I)
+    if not 2 <= len(parts) <= max_steps:
+        return []
+    plan = []
+    for index, part in enumerate(parts):
+        if index and not re.match(r"^(?:open|launch|start|bring|show|run)\b", part, re.I):
+            part = "open " + part
+        call = route_os_intent(part)
+        if not call or call["name"] != "app_launch":
+            return []
+        if any(previous["arguments"] == call["arguments"] for previous in plan):
+            return []
+        plan.append(call)
+    return plan
+
+
 def summarize_fast_result(tool_name: str, args: dict[str, Any], result: dict[str, Any]) -> str:
     """Produce a short, voice-friendly summary for a fast-routed OS tool result."""
     if not result.get("ok"):
@@ -189,6 +210,10 @@ def summarize_fast_result(tool_name: str, args: dict[str, Any], result: dict[str
             parts.append(f"CPU is at {cpu}%")
         if ram is not None:
             parts.append(f"RAM is at {ram}%")
+        if result.get("ram_total_gb") is not None and result.get("ram_used_gb") is not None:
+            parts.append(f"{result['ram_total_gb'] - result['ram_used_gb']:.2f} GB RAM available")
+        if result.get("disk_total_gb") is not None and result.get("disk_used_gb") is not None:
+            parts.append(f"{result['disk_total_gb'] - result['disk_used_gb']:.2f} GB disk space free")
         if isinstance(bat, dict) and bat.get("percent") is not None:
             parts.append(f"battery is at {bat['percent']}%")
         return (", ".join(parts) + ".") if parts else "System stats checked."
@@ -200,7 +225,9 @@ def summarize_fast_result(tool_name: str, args: dict[str, Any], result: dict[str
     if tool_name == "system_brightness":
         return f"Brightness set to {args.get('level')}%."
     if tool_name == "network_status":
-        return "Network status checked."
+        interfaces = result.get("interfaces") or {}
+        details = [f"{name}: {', '.join(addresses)}" for name, addresses in interfaces.items() if name != "lo"]
+        return "Network interfaces: " + "; ".join(details) if details else "No non-loopback IP addresses found."
     if tool_name == "network_toggle":
         state = "on" if args.get("enabled") else "off"
         return f"Turned {args.get('kind', 'network')} {state}."
@@ -209,8 +236,23 @@ def summarize_fast_result(tool_name: str, args: dict[str, Any], result: dict[str
     if tool_name == "memory_recall":
         val = result.get("value")
         return f"Your {args.get('key')} is {val}." if val is not None else f"I don't have {args.get('key')} saved."
+    if tool_name == "file_read":
+        text = str(result.get("content") or "")
+        return text[:3000] + (" (truncated)" if result.get("truncated") or len(text) > 3000 else "") if text else "The file is empty."
+    if tool_name == "file_list":
+        entries = result.get("entries") or []
+        return "Files: " + ", ".join(str(item.get("name")) for item in entries[:30]) if entries else "No files found."
+    if tool_name == "clipboard_read":
+        return str(result.get("text") or "Clipboard is empty.")[:3000]
+    if tool_name == "window_list":
+        return "\n".join(result.get("windows") or []) or "No open windows found."
+    if tool_name == "reminder_create":
+        return f"Reminder set: {args.get('title')} in {args.get('in_minutes')} minutes."
+    if tool_name == "reminder_list":
+        reminders = result.get("reminders") or []
+        return "Reminders: " + "; ".join(str(r.get("title")) for r in reminders[:25]) if reminders else "No reminders found."
     if tool_name == "file_write":
         return f"Saved to {args.get('path')}."
     if tool_name == "integrity_status":
         return "System integrity verified." if result.get("verified") else "System integrity check failed."
-    return "Done."
+    return f"{tool_name.replace('_', ' ').capitalize()} completed."

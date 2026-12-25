@@ -231,22 +231,9 @@ def test_voice_lock_screen_security() -> None:
     assert is_safe_locked_command("sudo rm -rf /") is False
 
 
-def test_desktop_delegate_validation() -> None:
-    from unittest.mock import patch
-    from vision_voice.main import _execute_desktop_delegate
-
-    # Strictly block shell & privilege-escalation binaries
-    assert _execute_desktop_delegate({"kind": "allowlisted_app", "argv": ["bash", "-c", "id"]}) is False
-    assert _execute_desktop_delegate({"kind": "allowlisted_app", "argv": ["sudo", "foot"]}) is False
-    assert _execute_desktop_delegate({"kind": "discovered_app", "argv": ["pkexec", "sh"]}) is False
-    assert _execute_desktop_delegate({"kind": "install_terminal", "argv": ["foot", "-e", "/tmp/evil.sh"]}) is False
-
-    # Allow strictly allowlisted terminal launch via shell=False
-    with patch("vision_voice.main.shutil.which", return_value="/usr/bin/foot"), \
-         patch("vision_voice.main.subprocess.Popen") as mock_popen:
-        assert _execute_desktop_delegate({"kind": "allowlisted_app", "argv": ["foot"]}) is True
-        mock_popen.assert_called_once()
-        assert mock_popen.call_args.kwargs["shell"] is False
+def test_voice_does_not_execute_desktop_argv() -> None:
+    from vision_voice import main
+    assert not hasattr(main, "_execute_desktop_delegate")
 
 
 def test_normalize_pcm16_boosts_quiet_speech_only() -> None:

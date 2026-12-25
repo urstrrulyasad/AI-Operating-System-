@@ -58,15 +58,17 @@ def test_service_mode_delegates_terminal_launch_end_to_end(tmp_path, monkeypatch
         manifest_hash="abc",
         checked_count=12,
     )
-    app = create_app(config=cfg, integrity_report=integ)
+    calls = []
+    async def executor(operation, arguments):
+        calls.append((operation, arguments))
+        return {"ok": True, "launched": "terminal"}
+    app = create_app(config=cfg, integrity_report=integ, desktop_executor=executor)
     with TestClient(app) as client:
         resp = client.post("/api/ask", json={"text": "Hey Vision, open the terminal.", "source": "voice"})
     assert resp.status_code == 200
     body = resp.json()
     assert body["ok"] is True
     assert "Opened terminal" in body["reply"]
-    assert body["desktop_delegate"] == {
-        "kind": "allowlisted_app",
-        "app": "terminal",
-        "argv": ["foot"],
-    }
+    assert "desktop_delegate" not in body
+    assert calls == [("app_launch", {"app": "terminal"})]
+    assert body["task_status"] == "completed"

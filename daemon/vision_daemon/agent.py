@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 import uuid
@@ -14,7 +15,8 @@ from jsonschema import Draft202012Validator
 from .app_discovery import launch_discovered_app, match_app
 from .app_installer import launch_install_terminal, parse_install_intent, resolve_install_plan
 from .config import VisionConfig
-from .fast_router import route_os_intent, summarize_fast_result
+from .desktop_broker import SESSION_TOOLS
+from .fast_router import route_app_sequence, route_os_intent, summarize_fast_result
 from .integrity import IntegrityReport
 from .learning import LearningEngine
 from .llm_client import LLMUnavailableError, LlamaServerClient
@@ -47,6 +49,7 @@ class VisionAgent:
         integrity: IntegrityReport,
         emit: EventEmitter,
         learning: LearningEngine | None = None,
+        desktop_executor: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         self.config = config
         self.llm = llm
@@ -56,6 +59,7 @@ class VisionAgent:
         self.integrity = integrity
         self.emit = emit
         self.learning = learning
+        self.desktop_executor = desktop_executor
         self.specialists = SpecialistAgentRegistry()
         self._cancel_event = asyncio.Event()
         self._busy_lock = asyncio.Lock()
@@ -64,6 +68,13 @@ class VisionAgent:
             spec = registry.get(name)
             if spec:
                 self._arg_validators[name] = Draft202012Validator(spec.parameters)
+
+    async def _launch_discovered(self, app: Any) -> dict[str, Any]:
+        if self.desktop_executor is not None:
+            return await self.desktop_executor("discovered_app", {"desktop_id": app.desktop_id})
+        if os.environ.get("VISION_SERVICE_MODE") == "1":
+            return {"ok": False, "error": "Desktop executor unavailable."}
+        return launch_discovered_app(app)
 
     def cancel(self) -> None:
         self._cancel_event.set()
@@ -79,14 +90,12 @@ class VisionAgent:
         sys_info = ""
         try:
             st = collect_system_stats()
-            ram = st.get("memory", {})
-            disk = st.get("disk", {})
             cpu = st.get("cpu_percent", "?")
             sys_info = (
                 "\n\n## Live System State\n"
                 f"OS: Vision OS | CPU: {cpu}% | "
-                f"RAM: {ram.get('used_gb', '?')}/{ram.get('total_gb', '?')} GiB | "
-                f"Disk free: {disk.get('free_gb', '?')} GiB"
+                f"RAM: {st.get('ram_used_gb', '?')}/{st.get('ram_total_gb', '?')} GiB | "
+                f"Disk used: {st.get('disk_used_gb', '?')}/{st.get('disk_total_gb', '?')} GiB"
             )
         except Exception:
             pass
@@ -156,7 +165,8 @@ class VisionAgent:
             seen_call_hashes: set[str] = set()
             final_reply = ""
             last_tps = 0.0
-            desktop_delegate: dict[str, Any] | None = None
+            task_failed = False
+            task_pending = False
             max_steps = max(1, self.config.policy.max_agent_steps)
             ctx = ToolContext(config=self.config, memory=self.memory, integrity=self.integrity)
             workflow_id = uuid.uuid4().hex[:10]
@@ -172,8 +182,11 @@ class VisionAgent:
                     await self.emit({"type": "state", "state": "idle"})
                     return {"ok": True, "reply": final_reply, "tokens_per_sec": 0.0, "steps": []}
 
+            fast_plan = route_app_sequence(cleaned, max_steps)
+            fast_summaries: list[str] = []
             for step_idx in range(max_steps):
                 if self._cancel_event.is_set():
+                    task_failed = True
                     final_reply = "Task cancelled."
                     break
 
@@ -181,7 +194,7 @@ class VisionAgent:
                 # Routed calls STILL pass through schema validation, SafetyGate, ApprovalQueue & AuditLog.
                 adaptive_mapping_id: int | None = None
                 used_llm_step = False
-                fast_env = route_os_intent(cleaned) if step_idx == 0 else None
+                fast_env = fast_plan[step_idx] if step_idx < len(fast_plan) else (route_os_intent(cleaned) if step_idx == 0 else None)
                 if fast_env is None and step_idx == 0 and self.learning is not None:
                     adaptive = self.learning.resolve_adaptive_intent(cleaned)
                     if adaptive is not None:
@@ -193,6 +206,7 @@ class VisionAgent:
                     if install_query is not None:
                         plan = resolve_install_plan(install_query)
                         if plan is None:
+                            task_failed = True
                             final_reply = f"I cannot safely install '{install_query}'. Use Vision Store or Terminal (sudo apt install <package>)."
                             break
                         plan_args = {
@@ -201,6 +215,7 @@ class VisionAgent:
                             "flatpak_id": plan.flatpak_id,
                         }
                         if self.learning is not None and self.learning.get_user_guard("package_install") == "blocked_by_user":
+                            task_failed = True
                             final_reply = "App installation is currently blocked by your learning privacy preference."
                             break
                         decision = SafetyDecision(
@@ -215,21 +230,28 @@ class VisionAgent:
                         status = await self.safety.wait_for_approval(pending)
                         await self.emit({"type": "approval_resolved", "approval_id": pending.approval_id, "status": status})
                         if status != "approved" or not self.safety.consume_for_execution(pending, "package_install", pending.arguments):
+                            task_failed = True
                             final_reply = "Installation cancelled — approval timed out." if status == "timeout" else "Installation cancelled as requested."
                             self.memory.record_audit("tool_call", {"app": plan.display_name}, tool_name="package_install", risk_tier=RiskTier.CONFIRM.value, decision=status)
                             break
                         await self.emit({"type": "state", "state": "executing", "tool": "package_install"})
-                        inst_res = launch_install_terminal(plan)
-                        if isinstance(inst_res.get("desktop_delegate"), dict):
-                            desktop_delegate = inst_res["desktop_delegate"]
-                        self.specialists.refresh()
+                        if self.desktop_executor is not None:
+                            inst_res = await self.desktop_executor("package_install", plan_args)
+                        elif os.environ.get("VISION_SERVICE_MODE") == "1":
+                            inst_res = {"ok": False, "error": "Desktop executor unavailable."}
+                        else:
+                            inst_res = launch_install_terminal(plan)
+                        task_failed = not bool(inst_res.get("ok"))
+                        task_pending = bool(inst_res.get("pending"))
+                        if inst_res.get("ok") and not task_pending:
+                            self.specialists.refresh()
                         step = {
                             "step": 1,
                             "tool": "package_install",
                             "arguments": plan_args,
                             "thought": plan.summary,
                             "tier": RiskTier.CONFIRM.value,
-                            "status": "ok" if inst_res.get("ok") else "error",
+                            "status": "pending" if task_pending else ("ok" if inst_res.get("ok") else "error"),
                             "result": inst_res,
                         }
                         steps.append(step)
@@ -256,9 +278,26 @@ class VisionAgent:
                         found_app = match_app(app_match.group(1))
                         if found_app is not None:
                             await self.emit({"type": "state", "state": "executing", "tool": "app_launch"})
-                            launch_res = launch_discovered_app(found_app)
-                            if isinstance(launch_res.get("desktop_delegate"), dict):
-                                desktop_delegate = launch_res["desktop_delegate"]
+                            # Dynamic discovery must not bypass user guards or the sealed policy.
+                            guard = self.learning.get_user_guard("app_launch") if self.learning else None
+                            discovery_args = {"desktop_id": found_app.desktop_id}
+                            decision = self.safety.classify("app_launch", discovery_args)
+                            if guard == "blocked_by_user" or decision.tier == RiskTier.BLOCKED:
+                                launch_res = {"ok": False, "error": "Application launch blocked by policy."}
+                            elif guard == "always_confirm" or decision.tier == RiskTier.CONFIRM:
+                                decision = SafetyDecision(RiskTier.CONFIRM, "Application launch requires confirmation.", "app_launch", found_app.name)
+                                pending = self.safety.create_approval("app_launch", discovery_args, decision, session_id=session_id)
+                                await self.emit({"type": "state", "state": "awaiting_approval"})
+                                await self.emit({"type": "approval_request", "approval": pending.to_dict()})
+                                status = await self.safety.wait_for_approval(pending)
+                                await self.emit({"type": "approval_resolved", "approval_id": pending.approval_id, "status": status})
+                                if status != "approved" or not self.safety.consume_for_execution(pending, "app_launch", discovery_args):
+                                    launch_res = {"ok": False, "error": "Application launch was not approved."}
+                                else:
+                                    launch_res = await self._launch_discovered(found_app)
+                            else:
+                                launch_res = await self._launch_discovered(found_app)
+                            task_failed = not bool(launch_res.get("ok"))
                             step = {
                                 "step": 1,
                                 "tool": "app_launch",
@@ -298,6 +337,7 @@ class VisionAgent:
                     try:
                         llm_res = await self.llm.complete(messages)
                     except LLMUnavailableError as exc:
+                        task_failed = True
                         final_reply = "Vision Core engine is currently offline."
                         self.memory.record_audit("llm_error", {"error": str(exc)}, decision="failed")
                         await self.emit({"type": "error", "message": final_reply})
@@ -312,6 +352,7 @@ class VisionAgent:
                     break
 
                 if env_type != "tool_call":
+                    task_failed = True
                     final_reply = "I received an invalid internal envelope and stopped safely."
                     break
 
@@ -341,6 +382,10 @@ class VisionAgent:
                         decision="invalid_rejected",
                     )
                     await self.emit({"type": "tool_event", "event": step})
+                    if fast_plan:
+                        task_failed = True
+                        final_reply = str(step["result"]["error"])
+                        break
                     messages.append({"role": "assistant", "content": json.dumps(env)})
                     messages.append(
                         {
@@ -354,6 +399,7 @@ class VisionAgent:
                     continue
                 call_digest = canonical_args_digest(tool_name, tool_args, session_id)
                 if call_digest in seen_call_hashes:
+                    task_failed = True
                     final_reply = f"Stopped repeated call to '{tool_name}' to prevent an execution loop."
                     self.memory.record_audit(
                         "tool_call",
@@ -394,6 +440,10 @@ class VisionAgent:
                         decision="blocked",
                     )
                     await self.emit({"type": "tool_event", "event": step})
+                    if fast_plan:
+                        task_failed = True
+                        final_reply = str(step["result"]["error"])
+                        break
                     messages.append({"role": "assistant", "content": json.dumps(env)})
                     messages.append(
                         {
@@ -435,6 +485,7 @@ class VisionAgent:
                             decision=status,
                         )
                         await self.emit({"type": "tool_event", "event": step})
+                        task_failed = True
                         final_reply = (
                             "Action cancelled — approval timed out."
                             if status == "timeout"
@@ -447,6 +498,7 @@ class VisionAgent:
                     if recheck.tier == RiskTier.BLOCKED or not self.safety.consume_for_execution(
                         pending, tool_name, pending.arguments
                     ):
+                        task_failed = True
                         final_reply = "Action aborted — approval binding or policy check failed."
                         self.memory.record_audit(
                             "tool_call",
@@ -459,14 +511,30 @@ class VisionAgent:
                     tool_args = pending.arguments
 
                 await self.emit({"type": "state", "state": "executing", "tool": tool_name})
-                result = await self.registry.execute(tool_name, tool_args, ctx)
+                try:
+                    if tool_name in SESSION_TOOLS and self.desktop_executor is not None:
+                        result = await self.desktop_executor(tool_name, tool_args)
+                    elif tool_name in SESSION_TOOLS and os.environ.get("VISION_SERVICE_MODE") == "1":
+                        result = {"ok": False, "error": "Desktop executor unavailable."}
+                    elif (os.environ.get("VISION_SERVICE_MODE") == "1" and tool_name.startswith("file_")
+                          and any(isinstance(tool_args.get(k), str) and not os.path.isabs(tool_args[k])
+                                  for k in ("path", "source", "destination") if k in tool_args)):
+                        result = {"ok": False, "error": "Use an absolute path accessible to Vision Core; relative paths would resolve under the service account."}
+                    else:
+                        result = await self.registry.execute(tool_name, tool_args, ctx)
+                except Exception as exc:
+                    result = {"ok": False, "error": f"{tool_name} failed: {type(exc).__name__}."}
+                if result.get("desktop_delegate"):
+                    result = {"ok": False, "error": "Desktop action was not executed."}
+                if result.get("delivered") is False:
+                    result = {"ok": False, "error": "Desktop notification was not delivered."}
                 step = {
                     "step": step_idx + 1,
                     "tool": tool_name,
                     "arguments": tool_args,
                     "thought": thought,
                     "tier": decision.tier.value,
-                    "status": "ok" if result.get("ok") else "error",
+                    "status": "pending" if result.get("pending") else ("ok" if result.get("ok") else "error"),
                     "result": result,
                 }
                 steps.append(step)
@@ -479,7 +547,7 @@ class VisionAgent:
                 )
                 if self.learning is not None:
                     if adaptive_mapping_id is not None:
-                        self.learning.record_mapping_outcome(adaptive_mapping_id, bool(result.get("ok")))
+                        self.learning.record_mapping_outcome(adaptive_mapping_id, bool(result.get("ok")) and not result.get("pending"))
                     self.learning.record_interaction(
                         cleaned,
                         tool_name=tool_name,
@@ -493,10 +561,19 @@ class VisionAgent:
                 await self.emit({"type": "tool_event", "event": step})
 
                 # Fast-routed OS commands complete in a single validated step (zero extra 2.3s LLM hop).
-                if isinstance(result.get("desktop_delegate"), dict):
-                    desktop_delegate = result["desktop_delegate"]
+                if not result.get("ok"):
+                    task_failed = True
+                    final_reply = str(result.get("error") or f"{tool_name} could not be completed.")
+                    break  # do not continue dependent tasks or ask the LLM to claim success
+                if result.get("pending"):
+                    task_pending = True
+                    final_reply = str(result.get("summary") or "Action started; completion is not verified.")
+                    break
                 if fast_env is not None:
-                    final_reply = summarize_fast_result(tool_name, tool_args, result)
+                    fast_summaries.append(summarize_fast_result(tool_name, tool_args, result))
+                    if fast_plan and step_idx + 1 < len(fast_plan):
+                        continue
+                    final_reply = ' '.join(fast_summaries)
                     break
 
                 await self.emit({"type": "state", "state": "thinking"})
@@ -510,10 +587,26 @@ class VisionAgent:
                     }
                 )
             else:
+                task_failed = True
                 final_reply = "I reached the maximum step limit for this request."
 
             if not final_reply:
-                final_reply = "Task complete."
+                task_failed = True
+                final_reply = "I could not verify that the task completed."
+            failed_steps = [step for step in steps if step.get("status") not in {"ok", "pending"}]
+            if failed_steps:
+                task_failed = True
+                # Model replies must not conceal a denied or invalid step.
+                if not any(step.get("status") == "ok" for step in steps):
+                    failure = failed_steps[-1]
+                    reason = (failure.get("result") or {}).get("error") or failure.get("reason")
+                    if reason:
+                        final_reply = str(reason)
+            task_status = ("failed" if task_failed else "pending" if task_pending else
+                           "completed" if steps else "answered")
+            if task_failed and any(step.get("status") == "ok" for step in steps):
+                task_status = "partial"
+                final_reply = "Task partially completed. " + final_reply
 
             self.memory.add_message(session_id, "assistant", final_reply)
             reply_event: dict[str, Any] = {
@@ -522,19 +615,17 @@ class VisionAgent:
                 "text": final_reply,
                 "tokens_per_sec": last_tps,
                 "steps": steps,
+                "task_status": task_status,
                 "agent": specialist.to_dict(),
             }
-            if desktop_delegate is not None:
-                reply_event["desktop_delegate"] = desktop_delegate
             await self.emit(reply_event)
             await self.emit({"type": "state", "state": "idle"})
             result_payload: dict[str, Any] = {
-                "ok": True,
+                "ok": not task_failed and not task_pending,
                 "reply": final_reply,
                 "tokens_per_sec": last_tps,
                 "steps": steps,
+                "task_status": task_status,
                 "agent": specialist.to_dict(),
             }
-            if desktop_delegate is not None:
-                result_payload["desktop_delegate"] = desktop_delegate
             return result_payload

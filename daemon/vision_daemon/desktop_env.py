@@ -18,7 +18,7 @@ def resolve_desktop_env() -> tuple[dict[str, str], bool]:
     When running inside the hardened `vision-daemon.service` sandbox
     (`VISION_SERVICE_MODE=1`, which enforces NoNewPrivileges=yes, PrivateTmp=yes,
     and ProtectSystem=strict), return `has_display=False` so GUI apps are always
-    delegated to the user's real Wayfire session (`vision-voice`) instead of
+    delegated to the user's real Wayland session (`vision-desktop`) instead of
     launching broken inside the daemon sandbox.
     """
     env = os.environ.copy()
@@ -49,20 +49,15 @@ def resolve_desktop_env() -> tuple[dict[str, str], bool]:
         for sock in sorted(rt_dir.glob("wayland-*")):
             if sock.name.endswith(".lock"):
                 continue
-            if os.access(sock, os.R_OK | os.W_OK):
+            if sock.is_socket() and os.access(sock, os.R_OK | os.W_OK):
                 env["XDG_RUNTIME_DIR"] = str(rt_dir)
                 env["WAYLAND_DISPLAY"] = sock.name
                 bus = rt_dir / "bus"
                 if bus.exists() and not env.get("DBUS_SESSION_BUS_ADDRESS"):
                     env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
-                if Path("/tmp/.X11-unix/X0").exists() and not env.get("DISPLAY"):
-                    env["DISPLAY"] = ":0"
                 return env, True
 
     if env.get("DISPLAY"):
-        return env, True
-    if Path("/tmp/.X11-unix/X0").exists():
-        env["DISPLAY"] = ":0"
         return env, True
 
     return env, False

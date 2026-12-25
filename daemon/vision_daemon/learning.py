@@ -312,9 +312,16 @@ class LearningEngine:
         """Delete optional learning history for user (NEVER touches mandatory audit_log)."""
         counts: dict[str, int] = {}
         with self._connect() as conn:
-            for tbl in ("interactions", "preferences", "intent_mappings", "user_guards", "skills"):
-                cur = conn.execute(f"DELETE FROM {tbl} WHERE user_id = ?", (user_id,))
-                counts[tbl] = cur.rowcount
+            # Fixed SQL statements, never interpolate identifiers even from constants.
+            statements = {
+                "interactions": "DELETE FROM interactions WHERE user_id = ?",
+                "preferences": "DELETE FROM preferences WHERE user_id = ?",
+                "intent_mappings": "DELETE FROM intent_mappings WHERE user_id = ?",
+                "user_guards": "DELETE FROM user_guards WHERE user_id = ?",
+                "skills": "DELETE FROM skills WHERE user_id = ?",
+            }
+            for tbl, statement in statements.items():
+                counts[tbl] = conn.execute(statement, (user_id,)).rowcount
             if self._fts_available:
                 conn.execute("DELETE FROM preferences_fts WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM skill_versions WHERE skill_id NOT IN (SELECT skill_id FROM skills)")

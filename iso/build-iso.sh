@@ -113,6 +113,8 @@ cat > config/hooks/live/0100-vision-setup.hook.chroot <<'HOOK'
 set -e
 # Create unprivileged user + writable runtime data dir
 id vision >/dev/null 2>&1 || useradd -m -s /bin/bash -G audio,video,netdev vision
+getent group vision-desktop >/dev/null || groupadd --system vision-desktop
+usermod -aG vision-desktop vision
 mkdir -p /var/lib/vision /opt/vision/venv /run/vision
 chown -R vision:vision /var/lib/vision
 
