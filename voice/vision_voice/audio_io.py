@@ -7,6 +7,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
+from collections import deque
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,7 +51,7 @@ def probe_audio() -> AudioCapabilities:
 
     # Verify /dev/snd exists so containers/VMs with zero sound cards degrade cleanly.
     has_snd = Path("/dev/snd").is_dir() and any(Path("/dev/snd").iterdir())
-    if not has_snd:
+    if not has_snd and not pipewire_socket_available():
         return AudioCapabilities(can_record=False, can_play=False, record_cmd=None, play_cmd=None)
 
     return AudioCapabilities(
@@ -77,7 +80,7 @@ def list_audio_devices(kind: str = "source") -> list[AudioDevice]:
     if shutil.which("pactl"):
         sub = "sources" if kind == "source" else "sinks"
         try:
-            p = subprocess.run(["pactl", "list", sub], capture_output=True, text=True, timeout=4, check=False)
+            p = subprocess.run(["pactl", "list", sub], capture_output=True, text=True, timeout=4, check=False, env={**os.environ, "LC_ALL": "C"})
             if p.returncode == 0 and p.stdout:
                 entries: list[tuple[str, str]] = []
                 cur_name = ""
@@ -102,7 +105,7 @@ def list_audio_devices(kind: str = "source") -> list[AudioDevice]:
     # Fallback: wpctl status parsing
     if shutil.which("wpctl"):
         try:
-            p = subprocess.run(["wpctl", "status"], capture_output=True, text=True, timeout=4, check=False)
+            p = subprocess.run(["wpctl", "status"], capture_output=True, text=True, timeout=4, check=False, env={**os.environ, "LC_ALL": "C"})
             if p.returncode == 0 and p.stdout:
                 section = "Sources:" if kind == "source" else "Sinks:"
                 in_sec = False
@@ -128,34 +131,147 @@ def list_audio_devices(kind: str = "source") -> list[AudioDevice]:
 
 
 def select_best_microphone(preferred: str = "") -> str | None:
-    """Choose user-preferred mic if present, else best non-monitor physical input."""
-    sources = list_audio_devices("source")
-    physical = [d for d in sources if not d.is_monitor]
+    """Honor the configured or actual default microphone, never a monitor source."""
+    physical = [d for d in list_audio_devices("source") if not d.is_monitor]
     if preferred:
         for d in physical:
             if d.name == preferred or d.description == preferred:
                 return d.name
-    if physical:
-        return physical[0].name
-    return None
+        # Do not silently substitute another microphone for an explicitly selected one.
+        return None
+    if shutil.which("pactl"):
+        try:
+            p = subprocess.run(["pactl", "get-default-source"], capture_output=True,
+                               text=True, timeout=3, check=False)
+            if p.returncode == 0 and any(d.name == p.stdout.strip() for d in physical):
+                return p.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return physical[0].name if physical else None
 
 
 def get_source_state(target: str | None = None) -> tuple[bool, bool, str]:
-    """Return (available, muted, status_text) for the selected or default mic."""
+    """Use the correct addressing API for Pulse names vs PipeWire numeric node IDs."""
+    if target and not target.isdecimal():
+        if not shutil.which("pactl"):
+            return False, False, "pactl unavailable for named source"
+        try:
+            p = subprocess.run(["pactl", "get-source-mute", target], capture_output=True,
+                               text=True, timeout=3, check=False, env={**os.environ, "LC_ALL": "C"})
+            state = p.stdout.strip().lower()
+            if p.returncode == 0 and state in {"mute: yes", "mute: no"}:
+                return True, state == "mute: yes", p.stdout.strip()
+            return False, False, p.stderr.strip() or "Selected microphone unavailable"
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, False, str(exc)
     if not shutil.which("wpctl"):
         return False, False, "wpctl unavailable"
-    node = target or "@DEFAULT_AUDIO_SOURCE@"
     try:
-        p = subprocess.run(["wpctl", "get-volume", node], capture_output=True, text=True, timeout=3, check=False)
-    except Exception:
-        return False, False, "wpctl error"
+        p = subprocess.run(["wpctl", "get-volume", target or "@DEFAULT_AUDIO_SOURCE@"],
+                           capture_output=True, text=True, timeout=3, check=False,
+                           env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, False, str(exc)
     out = (p.stdout or "").strip()
-    err = (p.stderr or "").strip()
-    combined = f"{out} {err}".lower()
-    if p.returncode != 0 or not out or "translate id error" in combined or "not a valid id" in combined or "'-1'" in combined:
-        return False, False, "No microphone detected"
-    muted = "MUTED" in out.upper()
-    return True, muted, out
+    if p.returncode != 0 or not out.startswith("Volume:"):
+        return False, False, p.stderr.strip() or "No microphone detected"
+    return True, "MUTED" in out.upper(), out
+
+
+class PCMStream:
+    """Bounded, continuous microphone reader. Audio stays in RAM until consumed."""
+    def __init__(self, caps: AudioCapabilities, sample_rate: int, target: str | None):
+        if not caps.can_record or not caps.record_cmd:
+            raise OSError("No microphone recorder")
+        self.frame_bytes = sample_rate * 2 // 10  # 100 ms PCM16 frames
+        self.target = target
+        self.frames = deque(maxlen=120)  # never buffer more than 12 seconds
+        self.condition = threading.Condition()
+        self.closed = False
+        if Path(caps.record_cmd).name == "pw-record":
+            cmd = [caps.record_cmd, "--raw", "--rate", str(sample_rate),
+                   "--channels", "1", "--format", "s16"]
+            if target:
+                cmd += ["--target", target]
+            cmd += ["-"]
+        else:
+            # The ALSA default device cannot accept Pulse source names.
+            cmd = [caps.record_cmd, "-q", "-t", "raw", "-f", "S16_LE",
+                   "-r", str(sample_rate), "-c", "1"]
+        self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.thread = threading.Thread(target=self._pump, daemon=True)
+        self.thread.start()
+
+    def _pump(self):
+        try:
+            assert self.process.stdout is not None
+            while not self.closed:
+                frame = self.process.stdout.read(self.frame_bytes)
+                if len(frame) != self.frame_bytes:
+                    break
+                with self.condition:
+                    self.frames.append(frame)
+                    self.condition.notify_all()
+        finally:
+            with self.condition:
+                self.closed = True
+                self.condition.notify_all()
+
+    def flush(self):
+        with self.condition:
+            self.frames.clear()
+
+    def read_frame(self, timeout: float = 1.5) -> bytes:
+        deadline = time.monotonic() + timeout
+        with self.condition:
+            while not self.frames and not self.closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Microphone stopped producing audio")
+                self.condition.wait(remaining)
+            if not self.frames:
+                raise OSError("Microphone stream closed")
+            return self.frames.popleft()
+
+    def utterance(self, wait_seconds: float, threshold: float, max_seconds: float = 8.0) -> bytes:
+        """Wait for speech, preserve 300ms pre-roll, stop at a 600ms speech endpoint."""
+        before = deque(maxlen=3)
+        spoken = []
+        silent_frames = 0
+        wait_frames = max(1, round(wait_seconds * 10))
+        max_frames = max(1, round(max_seconds * 10))
+        while not spoken or len(spoken) < max_frames:
+            frame = self.read_frame()
+            loud = pcm16_rms(frame) >= threshold
+            if not spoken:
+                if loud:
+                    spoken.extend(before)
+                    spoken.append(frame)
+                else:
+                    before.append(frame)
+                    wait_frames -= 1
+                    if wait_frames <= 0:
+                        return b""
+            else:
+                spoken.append(frame)
+                silent_frames = 0 if loud else silent_frames + 1
+                if silent_frames >= 6:
+                    break
+        return b"".join(spoken)
+
+    def close(self):
+        self.closed = True
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=2)
+        self.thread.join(timeout=2)
+        if self.process.stdout:
+            self.process.stdout.close()
+        self.flush()
 
 
 def write_wav_pcm16(path: Path, pcm_bytes: bytes, sample_rate: int = 16000, channels: int = 1) -> Path:
@@ -250,9 +366,11 @@ def record_clip(
     *,
     target: str | None = None,
     preroll_pcm: bytes = b"",
+    stream: PCMStream | None = None,
+    threshold: float = 0.0015,
 ) -> tuple[Path | None, bytes]:
     """Record a mono 16kHz PCM16 WAV clip (optional pre-roll + auto-gain). Returns (wav_path, raw_pcm)."""
-    raw_pcm = record_raw_pcm(seconds, caps, sample_rate=sample_rate, target=target)
+    raw_pcm = stream.utterance(seconds, threshold) if stream else record_raw_pcm(seconds, caps, sample_rate=sample_rate, target=target)
     if len(raw_pcm) < 64:
         return None, b""
     combined = normalize_pcm16((preroll_pcm + raw_pcm) if preroll_pcm else raw_pcm)

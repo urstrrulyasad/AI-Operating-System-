@@ -10,6 +10,7 @@ Type=simple
 Environment=PATH=/opt/vision/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=VISION_CONFIG_PATH=/usr/share/vision/model.toml
 Environment=PYTHONUNBUFFERED=1
+Environment=VISION_DESKTOP_SESSION=1
 ExecStart=/opt/vision/venv/bin/vision-voice
 Restart=on-failure
 RestartSec=3

@@ -18,6 +18,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -204,15 +205,11 @@ def launch_discovered_app(app: DesktopApp) -> dict[str, object]:
     argv = [resolved, *app.argv[1:]]
     env, has_display = resolve_desktop_env()
     if not has_display:
-        return {
-            "ok": True,
-            "launched": app.name,
-            "desktop_id": app.desktop_id,
-            "source": app.source,
-            "desktop_delegate": {"kind": "discovered_app", "desktop_id": app.desktop_id, "argv": argv},
-        }
+        return {"ok": False, "error": "No active desktop display."}
+    if env.get("VISION_DESKTOP_EXECUTOR") == "1" and shutil.which("systemd-run"):
+        argv = ["systemd-run", "--user", "--scope", "--quiet", "--", *argv]
     try:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             argv,
             env=env,
             shell=False,
@@ -221,6 +218,9 @@ def launch_discovered_app(app: DesktopApp) -> dict[str, object]:
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        time.sleep(0.5)
+        if proc.poll() not in (None, 0):
+            return {"ok": False, "error": f"Application exited immediately (code {proc.returncode})."}
         return {"ok": True, "launched": app.name, "desktop_id": app.desktop_id, "source": app.source}
     except OSError as exc:
         return {"ok": False, "error": str(exc)}

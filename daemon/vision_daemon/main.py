@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 from . import __version__
 from .agent import VisionAgent
 from .config import VisionConfig, load_config
+from .desktop_broker import DesktopBroker
 from .integrity import IntegrityReport, verify_manifest
 from .learning import LearningEngine
 from .llm_client import LlamaServerClient
@@ -121,6 +122,7 @@ def create_app(
     *,
     llm_client: LlamaServerClient | None = None,
     integrity_report: IntegrityReport | None = None,
+    desktop_executor=None,
 ) -> FastAPI:
     cfg = config or load_config()
     integrity = integrity_report or verify_manifest(
@@ -154,7 +156,9 @@ def create_app(
             learning.discover_skill_candidates(min_repeats=2)
 
     scheduler = VisionScheduler(memory, _on_reminder, on_idle_learning=_on_idle_learning)
-    agent = VisionAgent(cfg, llm, registry, safety, memory, integrity, ws_manager.broadcast, learning=learning)
+    broker = DesktopBroker() if os.environ.get("VISION_SERVICE_MODE") == "1" and desktop_executor is None else None
+    agent = VisionAgent(cfg, llm, registry, safety, memory, integrity, ws_manager.broadcast,
+                        learning=learning, desktop_executor=desktop_executor or (broker.execute if broker else None))
 
     async def _telemetry_loop() -> None:
         while True:
@@ -188,6 +192,11 @@ def create_app(
             },
             decision="started" if integrity.verified else "integrity_failed",
         )
+        if broker is not None and integrity.verified:
+            try:
+                await broker.start()
+            except OSError:
+                logger.exception("Desktop broker startup failed; desktop actions unavailable")
         scheduler.start()
         tel_task = asyncio.create_task(_telemetry_loop(), name="vision-telemetry")
         try:
@@ -195,6 +204,8 @@ def create_app(
         finally:
             tel_task.cancel()
             await scheduler.stop()
+            if broker is not None:
+                await broker.close()
 
     docs_enabled = not cfg.integrity.enforce
     app = FastAPI(

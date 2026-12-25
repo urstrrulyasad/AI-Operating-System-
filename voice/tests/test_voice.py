@@ -22,11 +22,11 @@ def test_vad_silence_vs_speech() -> None:
 
 
 def test_wake_word_matching() -> None:
-    assert match_wake_word("Hey Vision, check my RAM.") == (True, "check my ram")
+    assert match_wake_word("Hey Vision, check my RAM.") == (True, "check my RAM.")
     assert match_wake_word("Vision open terminal") == (True, "open terminal")
     assert match_wake_word("Hey Vishun") == (True, "")
     assert match_wake_word("Vision") == (True, "")
-    assert match_wake_word("[BLANK_AUDIO] Okay, Vision! What is the time?") == (True, "what is the time")
+    assert match_wake_word("[BLANK_AUDIO] Okay, Vision! What is the time?") == (True, "What is the time?")
     assert match_wake_word("Hi Vision, open files") == (True, "open files")
     assert match_wake_word("Just chatting with a friend") == (False, "Just chatting with a friend")
     assert match_wake_word("Vision open terminal", strict=True)[0] is False

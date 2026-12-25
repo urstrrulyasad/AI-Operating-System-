@@ -37,30 +37,25 @@ def _app_launch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
     env, has_display = resolve_desktop_env()
     if not has_display:
-        # Running as headless system service on a separate user's desktop:
-        # delegate strictly allowlisted launch to the active user session (vision-voice).
-        return {
-            "ok": True,
-            "launched": app_name,
-            "command": cmd,
-            "desktop_delegate": {"kind": "allowlisted_app", "app": app_name, "argv": cmd},
-        }
+        return {"ok": False, "error": "No active desktop display."}
     try:
+        argv = [exe, *cmd[1:]]
+        if env.get("VISION_DESKTOP_EXECUTOR") == "1" and shutil.which("systemd-run"):
+            argv = ["systemd-run", "--user", "--scope", "--quiet", "--", *argv]
         proc = subprocess.Popen(
-            [exe, *cmd[1:]],
+            argv,
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        time.sleep(0.12)
+        time.sleep(0.5)
         rc = proc.poll()
         if rc is not None and rc != 0:
             return {
                 "ok": False,
-                "error": f"'{app_name}' exited immediately (code {rc}). Delegating to desktop session.",
-                "desktop_delegate": {"kind": "allowlisted_app", "app": app_name, "argv": cmd},
+                "error": f"'{app_name}' exited immediately (code {rc}).",
             }
         return {"ok": True, "launched": app_name, "command": cmd}
     except Exception as exc:

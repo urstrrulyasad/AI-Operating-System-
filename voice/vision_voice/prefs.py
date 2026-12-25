@@ -13,7 +13,7 @@ VOICE_PREFS_PATH = Path.home() / ".config" / "vision-voice.json"
 DEFAULT_PREFS: dict[str, Any] = {
     "enabled": True,
     "wake_enabled": True,
-    "allow_short_wake": True,
+    "allow_short_wake": False,
     "gender": "male",
     "always_speak": True,
     "speak_progress": True,
@@ -54,7 +54,7 @@ def load_voice_prefs(prefs_path: Path | None = None) -> dict[str, Any]:
             return prefs
         prefs["enabled"] = bool(raw.get("enabled", True))
         prefs["wake_enabled"] = bool(raw.get("wake_enabled", True))
-        prefs["allow_short_wake"] = bool(raw.get("allow_short_wake", True))
+        prefs["allow_short_wake"] = bool(raw.get("allow_short_wake", False))
         gender = str(raw.get("gender", "male")).strip().lower()
         prefs["gender"] = "female" if gender == "female" else "male"
         prefs["always_speak"] = bool(raw.get("always_speak", True))

@@ -189,6 +189,10 @@ def summarize_fast_result(tool_name: str, args: dict[str, Any], result: dict[str
             parts.append(f"CPU is at {cpu}%")
         if ram is not None:
             parts.append(f"RAM is at {ram}%")
+        if result.get("ram_total_gb") is not None and result.get("ram_used_gb") is not None:
+            parts.append(f"{result['ram_total_gb'] - result['ram_used_gb']:.2f} GB RAM available")
+        if result.get("disk_total_gb") is not None and result.get("disk_used_gb") is not None:
+            parts.append(f"{result['disk_total_gb'] - result['disk_used_gb']:.2f} GB disk space free")
         if isinstance(bat, dict) and bat.get("percent") is not None:
             parts.append(f"battery is at {bat['percent']}%")
         return (", ".join(parts) + ".") if parts else "System stats checked."
@@ -200,7 +204,9 @@ def summarize_fast_result(tool_name: str, args: dict[str, Any], result: dict[str
     if tool_name == "system_brightness":
         return f"Brightness set to {args.get('level')}%."
     if tool_name == "network_status":
-        return "Network status checked."
+        interfaces = result.get("interfaces") or {}
+        details = [f"{name}: {', '.join(addresses)}" for name, addresses in interfaces.items() if name != "lo"]
+        return "Network interfaces: " + "; ".join(details) if details else "No non-loopback IP addresses found."
     if tool_name == "network_toggle":
         state = "on" if args.get("enabled") else "off"
         return f"Turned {args.get('kind', 'network')} {state}."
@@ -209,8 +215,23 @@ def summarize_fast_result(tool_name: str, args: dict[str, Any], result: dict[str
     if tool_name == "memory_recall":
         val = result.get("value")
         return f"Your {args.get('key')} is {val}." if val is not None else f"I don't have {args.get('key')} saved."
+    if tool_name == "file_read":
+        text = str(result.get("content") or "")
+        return text[:3000] + (" (truncated)" if result.get("truncated") or len(text) > 3000 else "") if text else "The file is empty."
+    if tool_name == "file_list":
+        entries = result.get("entries") or []
+        return "Files: " + ", ".join(str(item.get("name")) for item in entries[:30]) if entries else "No files found."
+    if tool_name == "clipboard_read":
+        return str(result.get("text") or "Clipboard is empty.")[:3000]
+    if tool_name == "window_list":
+        return "\n".join(result.get("windows") or []) or "No open windows found."
+    if tool_name == "reminder_create":
+        return f"Reminder set: {args.get('title')} in {args.get('in_minutes')} minutes."
+    if tool_name == "reminder_list":
+        reminders = result.get("reminders") or []
+        return "Reminders: " + "; ".join(str(r.get("title")) for r in reminders[:25]) if reminders else "No reminders found."
     if tool_name == "file_write":
         return f"Saved to {args.get('path')}."
     if tool_name == "integrity_status":
         return "System integrity verified." if result.get("verified") else "System integrity check failed."
-    return "Done."
+    return f"{tool_name.replace('_', ' ').capitalize()} completed."

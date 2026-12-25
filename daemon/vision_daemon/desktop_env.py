@@ -18,7 +18,7 @@ def resolve_desktop_env() -> tuple[dict[str, str], bool]:
     When running inside the hardened `vision-daemon.service` sandbox
     (`VISION_SERVICE_MODE=1`, which enforces NoNewPrivileges=yes, PrivateTmp=yes,
     and ProtectSystem=strict), return `has_display=False` so GUI apps are always
-    delegated to the user's real Wayfire session (`vision-voice`) instead of
+    delegated to the user's real Wayland session (`vision-desktop`) instead of
     launching broken inside the daemon sandbox.
     """
     env = os.environ.copy()
