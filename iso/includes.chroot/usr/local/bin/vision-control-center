@@ -31,6 +31,24 @@ VOICE_PREFS_PATH = Path.home() / ".config" / "vision-voice.json"
 DEFAULT_WALLPAPER = Path("/usr/share/vision-desktop/wallpaper.png")
 WAYFIRE_CFG = Path.home() / ".config" / "wayfire.ini"
 
+def developer_contact_text() -> str:
+    """Optional local-only developer contact, never included in the public ISO."""
+    path = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "vision-desktop" / "developer-contact.json"
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data = json.loads(handle.read(4097))
+        if not isinstance(data, dict):
+            return ""
+        lines = []
+        for key, label in (("contact", "Contact"), ("email", "Email")):
+            value = data.get(key)
+            if isinstance(value, str) and 0 < len(value) <= 160 and value.isprintable():
+                lines.append(f"{label}: {value}\n")
+        return "".join(lines)
+    except (OSError, ValueError):
+        return ""
+
+
 CSS = b"""
 window { background-color: #06111e; color: #f4f4f5; font-family: "Inter", sans-serif; }
 headerbar {
@@ -998,8 +1016,7 @@ def main() -> int:
         "About This Computer",
         f"OS: Vision OS 0.1 (Debian 13 Trixie Core)\n"
         f"Developer: Ansar Shaikh\n"
-        f"Contact: 9423235708\n"
-        f"Email: webdev.ansar@gmail.com\n"
+        f"{developer_contact_text()}"
         f"Kernel: Linux {platform.release()}\n"
         f"Processor: {cpu_name}\n"
         f"Memory: {ram_total}\n"

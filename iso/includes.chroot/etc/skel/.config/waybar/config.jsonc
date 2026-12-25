@@ -155,11 +155,11 @@
       "on-click": "/usr/local/bin/vision-mode normal"
     },
     "custom/taskstatus": {
-      "exec": "/usr/local/bin/vision-mode task-status",
-      "interval": 3,
+      "exec": "/usr/local/bin/vision-task-status",
       "format": "{}",
       "tooltip-format": "Background AI status · click to view progress",
-      "on-click": "/usr/local/bin/vision-mode ai"
+      "on-click": "/usr/local/bin/vision-mode ai",
+      "restart-interval": 5
     }
   },
   {

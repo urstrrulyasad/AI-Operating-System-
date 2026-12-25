@@ -16,6 +16,8 @@ ISO_NAME="vision-os-amd64.iso"
 
 PRESET="${VISION_LLM_PRESET:-qwen2.5-3b}"
 KERNEL_SOURCE="${VISION_KERNEL_SOURCE:-trixie}"
+CPU_ARCH="${VISION_CPU_ARCH:-avx2}"
+case "$CPU_ARCH" in avx2|sse42) ;; *) echo "Unsupported CPU architecture: $CPU_ARCH" >&2; exit 1;; esac
 
 mkdir -p "${WORK_DIR}" "${CACHE_ROOTFS}" "${DIST_DIR}"
 
@@ -50,8 +52,9 @@ fi
 echo "[build-iso] Step 3/6: Compile portable CPU-only llama-server & whisper-cli..."
 BIN_CACHE="${CACHE_BASE}/bin"
 mkdir -p "${BIN_CACHE}"
-if [[ ! -x "${BIN_CACHE}/llama-server" ]]; then
-  OUT_DIR="${BIN_CACHE}" bash "${REPO_ROOT}/llm/scripts/build_llama_cpp.sh"
+LLAMA_CACHE="${BIN_CACHE}/llama-${CPU_ARCH}"
+if [[ ! -x "${LLAMA_CACHE}/llama-server" ]]; then
+  VISION_CPU_ARCH="${CPU_ARCH}" OUT_DIR="${LLAMA_CACHE}" bash "${REPO_ROOT}/llm/scripts/build_llama_cpp.sh"
 fi
 if [[ ! -x "${BIN_CACHE}/whisper-cli" ]]; then
   rm -rf /tmp/whisper-src
@@ -88,7 +91,9 @@ elif [[ "${KERNEL_SOURCE}" == "deb" ]] && compgen -G "${REPO_ROOT}/iso/custom-ke
 fi
 
 # Inject compiled binaries
-install -Dm755 "${BIN_CACHE}/llama-server" config/includes.chroot/usr/local/bin/llama-server
+install -Dm755 "${LLAMA_CACHE}/llama-server" config/includes.chroot/usr/local/bin/llama-server
+mkdir -p config/includes.chroot/usr/local/lib/vision
+printf "%s\n" "${CPU_ARCH}" > config/includes.chroot/usr/local/lib/vision/llama-cpu-arch
 install -Dm755 "${BIN_CACHE}/whisper-cli" config/includes.chroot/usr/local/bin/whisper-cli
 install -Dm755 "${REPO_ROOT}/llm/scripts/run_llama_server.sh" config/includes.chroot/usr/local/lib/vision/run_llama_server.sh
 install -Dm644 "${REPO_ROOT}/llm/scripts/choose_cpu_profile.py" config/includes.chroot/usr/local/lib/vision/choose_cpu_profile.py
@@ -218,7 +223,7 @@ cp -f /usr/share/applications/install-vision-os.desktop /home/vision/Desktop/
 chmod 0755 /home/vision/Desktop/install-vision-os.desktop
 chown -R vision:vision /home/vision
 [ -f /etc/xdg/labwc/autostart ] && chmod 0755 /etc/xdg/labwc/autostart
-chmod 0755 /usr/local/lib/vision/launch-hud.sh /usr/local/lib/vision/post-install.sh /usr/local/lib/vision/auto-driver-setup.sh /usr/local/lib/vision/install-app-with-retry.sh /usr/local/bin/vision-installer /usr/local/bin/vision-welcome /usr/local/bin/vision-toggle-motion /usr/local/bin/vision-control-center /usr/local/bin/vision-store /usr/local/bin/vision-app-diag /usr/local/bin/vision-learning-center /usr/local/bin/vision-network /usr/local/bin/vision-gui-helper /usr/local/bin/vision-mode
+chmod 0755 /usr/local/lib/vision/launch-hud.sh /usr/local/lib/vision/post-install.sh /usr/local/lib/vision/auto-driver-setup.sh /usr/local/lib/vision/install-app-with-retry.sh /usr/local/bin/vision-installer /usr/local/bin/vision-welcome /usr/local/bin/vision-toggle-motion /usr/local/bin/vision-control-center /usr/local/bin/vision-store /usr/local/bin/vision-app-diag /usr/local/bin/vision-learning-center /usr/local/bin/vision-network /usr/local/bin/vision-gui-helper /usr/local/bin/vision-mode /usr/local/bin/vision-task-status
 /usr/bin/python3 /usr/local/bin/vision-network --check-dependencies
 
 # Install Sublime Text as default text editor (official GPG-signed APT repo, TLS verified; mousepad stays fallback)

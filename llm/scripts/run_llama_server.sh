@@ -45,17 +45,37 @@ if [[ "${MODE}" == "performance" ]]; then
   UBATCH=256
 fi
 
-# CPU ISA feature check (prevent unexpected SIGILL on older SSE4.2-only CPUs)
-if [[ -r /proc/cpuinfo ]] && ! grep -q '\bavx2\b' /proc/cpuinfo; then
-  if [[ -x /usr/local/bin/llama-server-sse42 ]]; then
-    LLAMA_BIN=/usr/local/bin/llama-server-sse42
-  else
-    echo "[vision-llm] WARNING: CPU lacks AVX2 and no sse42 fallback binary found." >&2
-    LLAMA_BIN=/usr/local/bin/llama-server
-  fi
-else
-  LLAMA_BIN=/usr/local/bin/llama-server
+# CPU feature check must not be silently skipped in a chroot. The ISO
+# records its compiled ISA; older ISOs default to the original AVX2 build.
+ARCH_FILE="$(dirname "$0")/llama-cpu-arch"
+CPU_ARCH=avx2
+if [[ -r "${ARCH_FILE}" ]]; then
+  read -r CPU_ARCH < "${ARCH_FILE}"
 fi
+if [[ ! -r /proc/cpuinfo ]]; then
+  echo "[vision-llm] Cannot verify CPU flags: mount /proc before starting inference." >&2
+  exit 1
+fi
+LLAMA_BIN=/usr/local/bin/llama-server
+case "${CPU_ARCH}" in
+  avx2)
+    if ! grep -qw avx2 /proc/cpuinfo || ! grep -qw fma /proc/cpuinfo || ! grep -qw f16c /proc/cpuinfo; then
+      if [[ -x /usr/local/bin/llama-server-sse42 ]] && grep -qw sse4_2 /proc/cpuinfo; then
+        LLAMA_BIN=/usr/local/bin/llama-server-sse42
+      else
+        echo "[vision-llm] CPU does not support this AVX2 build. Use an SSE4.2 ISO." >&2
+        exit 1
+      fi
+    fi
+    ;;
+  sse42)
+    if ! grep -qw sse4_2 /proc/cpuinfo; then
+      echo "[vision-llm] CPU does not support SSE4.2." >&2
+      exit 1
+    fi
+    ;;
+  *) echo "[vision-llm] Unknown compiled CPU architecture." >&2; exit 1 ;;
+esac
 
 echo "[vision-llm] Starting ${LLAMA_BIN} (model=${MODEL_FILE}, ctx=${CTX}, kv=${KV_TYPE}, threads=${THREADS}, batch_threads=${BATCH_THREADS}, mode=${MODE})"
 exec "${LLAMA_BIN}" \

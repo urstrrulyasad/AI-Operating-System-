@@ -128,8 +128,8 @@ def _extract_docx_text(raw: bytes) -> str:
     return "\n".join(paragraphs)
 
 
-def _read_file_sync(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    path = _resolve_user_path(str(args.get("path", "")))
+def read_path_text(path: Path) -> dict[str, Any]:
+    """Bounded text/document extraction from an already-authorized path."""
     if not path.is_file():
         return {"ok": False, "error": f"File not found: {path}"}
     suffix = path.suffix.lower()
@@ -178,7 +178,7 @@ def _read_file_sync(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
 
 def _file_read(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    return _read_file_sync(args, ctx)
+    return read_path_text(_resolve_user_path(str(args.get("path", ""))))
 
 
 async def _file_read_async(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:

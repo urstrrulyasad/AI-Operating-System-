@@ -25,10 +25,15 @@ class TaskProgress:
 
     def observe(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
+        session = str(event.get("session_id", self.session_id))[:64]
+        if kind != "user_message" and session != self.session_id:
+            return
         if kind == "user_message":
             self.state = "thinking"
             self.tool = None
-            self.session_id = str(event.get("session_id", "default"))[:64]
+            if session != self.session_id:
+                self.tokens_per_sec = 0.0
+            self.session_id = session
             self.request = str(event.get("text", ""))[:4000]
             self.reply = ""
             self.outcome = "running"
@@ -62,7 +67,9 @@ class TaskProgress:
         return {"state": self.state, "outcome": self.outcome, "steps_done": len(self.steps)}
 
     def snapshot(self, session_id: str = "default") -> dict[str, Any]:
-        same_session = self.session_id == session_id
-        return {**self.public_status(), "tool": self.tool, "request": self.request if same_session else "",
-                "reply": self.reply if same_session else "", "started_at": self.started_at, "finished_at": self.finished_at,
+        if self.session_id != session_id:
+            # No tool, count, timing, outcome or inference data crosses sessions.
+            return TaskProgress(session_id=session_id).snapshot(session_id)
+        return {**self.public_status(), "tool": self.tool, "request": self.request,
+                "reply": self.reply, "started_at": self.started_at, "finished_at": self.finished_at,
                 "tokens_per_sec": self.tokens_per_sec, "steps": [dict(s) for s in self.steps]}

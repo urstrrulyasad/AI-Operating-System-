@@ -33,7 +33,8 @@ def test_progress_metadata_and_reconnect():
     p.observe({"type": "tool_event", "event": step})
     assert p.public_status() == {"state": "executing", "outcome": "running", "steps_done": 1}
     assert p.snapshot("work")["request"] == "Do a task"
-    assert not p.snapshot("other")["request"]
+    assert p.snapshot("other") == TaskProgress(session_id="other").snapshot("other")
+    assert p.snapshot("other")["tool"] is None and p.snapshot("other")["steps"] == []
     assert "private" not in str(p.snapshot("work"))
     p.observe({"type": "reply", "text": "Stopped.", "task_status": "cancelled", "tokens_per_sec": 30.0})
     p.observe({"type": "state", "state": "idle"})
@@ -63,7 +64,7 @@ def test_mode_endpoint_same_origin_and_progress(tmp_path):
         assert "desktop_normal_mode" not in app.state.registry.names()
         assert c.post("/api/ask", json={"text": "What is the meaning of a test?"}).status_code == 200
         result = c.get("/api/task-progress").json()
-        assert set(result) == {"state", "outcome", "steps_done"} and result["state"] == "idle"
+        assert result == {"state": "idle"}
         with c.websocket_connect("/ws") as ws:
             hello = ws.receive_json()
             assert hello["task_progress"]["reply"] == "Ready."
@@ -135,4 +136,53 @@ def test_switch_normal_during_running_task_preserves_execution(tmp_path):
         finally:
             release.set()
         assert pending.result(timeout=5).json()["ok"]
-        assert client.get("/api/task-progress").json()["outcome"] == "answered"
+        assert client.get("/api/task-progress").json() == {"state": "idle"}
+        with client.websocket_connect("/ws") as ws:
+            assert ws.receive_json()["task_progress"]["outcome"] == "answered"
+
+
+def test_hud_matching_falls_back_to_chromium_id(tmp_path):
+    path = Path(__file__).resolve().parents[2] / "iso/includes.chroot/usr/local/bin/vision-mode"
+    mock = tmp_path / "wlrctl"
+    mock.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$MODE_TEST_LOG"\ncase "$*" in\n*"app_id:vision-hud"*) exit 1;;\n*) exit 0;;\nesac\n')
+    mock.chmod(0o700)
+    log = tmp_path / "calls"
+    env = {**os.environ, "PATH": str(tmp_path) + ":" + os.environ["PATH"],
+           "XDG_CONFIG_HOME": str(tmp_path / "config"), "MODE_TEST_LOG": str(log)}
+    subprocess.run(["sh", str(path), "normal"], env=env, check=True)
+    subprocess.run(["sh", str(path), "ai"], env=env, check=True)
+    calls = log.read_text().splitlines()
+    assert "toplevel minimize app_id:chrome-127.0.0.1__-Default" in calls
+    assert "toplevel focus app_id:chrome-127.0.0.1__-Default" in calls
+    assert all(line.count("app_id:") == 1 for line in calls)
+
+
+def test_scoped_progress_broadcast():
+    from unittest.mock import AsyncMock
+    from vision_daemon.main import ConnectionManager
+    async def run():
+        manager = ConnectionManager()
+        a, b = AsyncMock(), AsyncMock()
+        await manager.connect(a, "one")
+        await manager.connect(b, "two")
+        await manager.broadcast({"type": "tool_event"}, session_id="one")
+        a.send_json.assert_awaited_once()
+        b.send_json.assert_not_awaited()
+        await manager.broadcast({"type": "system_stats"})
+        b.send_json.assert_awaited_once()
+    asyncio.run(run())
+
+
+def test_state_only_event_stream(tmp_path):
+    from unittest.mock import AsyncMock
+    cfg = replace(load_config(), data_dir=tmp_path)
+    app = create_app(cfg, llm_client=ReplyLLM(), integrity_report=IntegrityReport(
+        True, True, "manifest.sha256", "a" * 64, 7))
+    async def run():
+        route = next(r.endpoint for r in app.routes if r.path == "/api/task-status-stream")
+        req = AsyncMock()
+        req.is_disconnected.return_value = False
+        response = await route(req)
+        assert await anext(response.body_iterator) == "data: idle\n\n"
+        await response.body_iterator.aclose()
+    asyncio.run(run())

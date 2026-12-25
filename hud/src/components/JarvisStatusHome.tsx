@@ -115,7 +115,7 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
           <button aria-pressed={sideTab==='workspace'} onClick={()=>setSideTab('workspace')}>Workspace</button>
           <button aria-pressed={sideTab==='system'} onClick={()=>setSideTab('system')}>System</button>
         </div>
-        <div hidden={sideTab!=='workspace'}><LiveWorkspacePreview busy={busy} activeTool={p.activeTool} visible={sideTab==='workspace'&&!p.compact&&!p.modeSwitching} onOpenDesktop={p.onOpenDesktop}/></div>
+        <div hidden={sideTab!=='workspace'}><LiveWorkspacePreview busy={busy} outcome={p.taskOutcome} activeTool={p.activeTool} visible={sideTab==='workspace'&&!p.compact&&!p.modeSwitching} onOpenDesktop={p.onOpenDesktop}/></div>
         {sideTab==='system'&&<><div className="panel-heading"><Cpu size={15}/> SYSTEM TELEMETRY</div>
         <Gauge label="Processor" value={p.stats?.cpu_percent??null} detail={p.stats?`${p.stats.cpu_cores_logical} logical threads`:'Not available'} icon={Cpu}/>
         <Gauge label="Memory" value={p.stats?.ram_percent??null} detail={p.stats?`${p.stats.ram_used_gb.toFixed(1)} / ${p.stats.ram_total_gb.toFixed(1)} GiB`:'Not available'} icon={Activity}/>

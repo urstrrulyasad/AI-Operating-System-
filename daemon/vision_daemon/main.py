@@ -24,7 +24,7 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -105,9 +105,11 @@ class ConnectionManager:
     def has_clients(self) -> bool:
         return bool(self._clients)
 
-    async def broadcast(self, event: dict[str, Any]) -> None:
+    async def broadcast(self, event: dict[str, Any], *, session_id: str | None = None) -> None:
         dead: list[WebSocket] = []
-        for ws in list(self._clients):
+        for ws, owner in list(self._clients.items()):
+            if session_id is not None and owner != session_id:
+                continue
             try:
                 await ws.send_json(event)
             except Exception:
@@ -156,10 +158,17 @@ def create_app(
     llm = llm_client or LlamaServerClient(cfg)
     ws_manager = ConnectionManager()
     progress = TaskProgress()
+    progress_changed = asyncio.Condition()
 
     async def emit_task_event(event: dict[str, Any]) -> None:
-        progress.observe(event)
-        await ws_manager.broadcast(event)
+        async with progress_changed:
+            before = progress.state
+            progress.observe(event)
+            if progress.state != before:
+                progress_changed.notify_all()
+        # Integrity/telemetry are global system signals. Task contents and approvals
+        # must only go to the originating conversation.
+        await ws_manager.broadcast(event, session_id=str(event.get("session_id", "default")))
     mute_marker = cfg.data_dir / "voice-muted"
     voice_status: dict[str, Any] = {
         "enabled": cfg.voice.enabled,
@@ -314,7 +323,29 @@ def create_app(
     @app.get("/api/task-progress")
     async def api_task_progress() -> dict[str, Any]:
         # The native bar needs only lifecycle state, not the user's task text.
-        return progress.public_status()
+        return {"state": progress.state}
+
+    @app.get("/api/task-status-stream")
+    async def api_task_status_stream(request: Request) -> StreamingResponse:
+        # The native top bar sees only a small global lifecycle signal. No
+        # request, tool names, step counts, inference values or results.
+        async def events():
+            last = None
+            while not await request.is_disconnected():
+                async with progress_changed:
+                    if last == progress.state:
+                        try:
+                            await asyncio.wait_for(progress_changed.wait_for(lambda: last != progress.state), 15)
+                        except TimeoutError:
+                            pass
+                    state = progress.state
+                if state != last:
+                    last = state
+                    yield f"data: {state}\n\n"
+                else:
+                    yield ": heartbeat\n\n"
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     @app.post("/api/desktop/normal-mode")
     async def api_normal_mode(request: Request) -> dict[str, Any]:

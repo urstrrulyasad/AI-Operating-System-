@@ -96,15 +96,26 @@ jobs:
 
       - name: Measure sealed offline LLM in built rootfs (real CPU decode)
         run: |
-          docker run --rm --network none \
+          docker run --rm --network none --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
             -v "${PWD}:/work" -v vision-rootfs-cache:/cache \
             --entrypoint /bin/bash vision-iso-builder:trixie -c '
               set -euo pipefail
               ROOT=/cache/vision-rootfs/chroot
+              PID=
+              cleanup() {
+                if [ -n "$PID" ]; then kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; fi
+                mountpoint -q "$ROOT/sys" && umount "$ROOT/sys" || true
+                mountpoint -q "$ROOT/proc" && umount "$ROOT/proc" || true
+              }
+              trap cleanup EXIT
+              mkdir -p "$ROOT/proc" "$ROOT/sys"
+              mount -t proc -o ro,nosuid,nodev,noexec proc "$ROOT/proc"
+              mount --bind /sys "$ROOT/sys"
+              mount -o remount,bind,ro,nosuid,nodev,noexec "$ROOT/sys"
+              test -r "$ROOT/proc/cpuinfo"
               chroot "$ROOT" /usr/local/lib/vision/run_llama_server.sh >/work/dist/INFERENCE_SERVER.log 2>&1 &
               PID=$!
-              trap "kill $PID 2>/dev/null || true; wait $PID 2>/dev/null || true" EXIT
-              chroot "$ROOT" /usr/local/bin/vision-benchmark --wait 120 --runs 3 --tokens 96 | tee /work/dist/MODEL_BENCHMARK.json
+              chroot "$ROOT" /usr/local/bin/vision-benchmark --server-pid "$PID" --wait 120 --runs 3 --tokens 96 | tee /work/dist/MODEL_BENCHMARK.json
             '
           test -s dist/MODEL_BENCHMARK.json
 
