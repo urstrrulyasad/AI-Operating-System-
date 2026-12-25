@@ -35,12 +35,13 @@ pciutils
 usbutils
 unzip
 
-# Audio (PipeWire stack + Intel/AMD/SOF laptop mic firmware + espeak-ng TTS fallback)
+# Audio (PipeWire stack + Bluetooth earbuds/HFP + Intel/AMD/SOF laptop mic firmware + espeak-ng TTS fallback)
 pipewire
 pipewire-pulse
 pulseaudio-utils
 pipewire-alsa
 wireplumber
+libspa-0.2-bluetooth
 alsa-utils
 alsa-ucm-conf
 alsa-topology-conf
@@ -81,6 +82,13 @@ evince
 ristretto
 vlc
 wlrctl
+wtype
+xdotool
+python3-evdev
+tesseract-ocr
+tesseract-ocr-eng
+gir1.2-atspi-2.0
+libatk-wrapper-java-jni
 wl-clipboard
 brightnessctl
 libnotify-bin

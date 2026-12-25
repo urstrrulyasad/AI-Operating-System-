@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -134,24 +135,210 @@ def list_audio_devices(kind: str = "source") -> list[AudioDevice]:
     return []
 
 
-def select_best_microphone(preferred: str = "") -> str | None:
-    """Honor the configured or actual default microphone, never a monitor source."""
+_BLUETOOTH_TOKENS = (
+    "bluez_input",
+    "bluez_output",
+    "bluez_card",
+    "bluetooth",
+    "headset-head-unit",
+    "handsfree",
+    "airpod",
+    "airbud",
+    "earbud",
+    "buds",
+    "tws",
+)
+_HEADSET_TOKENS = (
+    "headset",
+    "headphone",
+    "earphone",
+    "trrs",
+    "analog-input-headset",
+    "analog-output-headphones",
+)
+_INTERNAL_TOKENS = (
+    "internal",
+    "built-in",
+    "builtin",
+    "digital mic",
+    "dmic",
+    "array",
+    "laptop",
+)
+
+
+def classify_audio_device(device: AudioDevice) -> str:
+    """Classify an audio source/sink as bluetooth, headset, usb, internal, or external."""
+    hay = f"{device.name} {device.description}".lower()
+    if any(tok in hay for tok in _BLUETOOTH_TOKENS):
+        return "bluetooth"
+    if any(tok in hay for tok in _HEADSET_TOKENS):
+        return "headset"
+    if "usb" in hay:
+        return "usb"
+    if any(tok in hay for tok in _INTERNAL_TOKENS):
+        return "internal"
+    return "external"
+
+
+def _device_priority(device: AudioDevice) -> int:
+    kind = classify_audio_device(device)
+    base = {"bluetooth": 40, "headset": 30, "usb": 28, "external": 20, "internal": 10}.get(kind, 15)
+    return base + (2 if device.is_default else 0)
+
+
+def _sync_default_device(name: str, kind: str = "source") -> None:
+    """Best-effort sync of Pulse/PipeWire default source or sink so other apps match."""
+    if os.name == "nt" or not name or name.isdecimal() or not shutil.which("pactl"):
+        return
+    cmd = ["pactl", "set-default-source" if kind == "source" else "set-default-sink", name]
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def get_source_volume_percent(target: str | None = None) -> int | None:
+    """Read current input source volume percentage via pactl or wpctl."""
+    if os.name == "nt":
+        return None
+    if target and not target.isdecimal() and shutil.which("pactl"):
+        try:
+            p = subprocess.run(
+                ["pactl", "get-source-volume", target],
+                capture_output=True, text=True, timeout=3, check=False,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+            if p.returncode == 0 and p.stdout:
+                m = re.search(r"(\d{1,3})%", p.stdout)
+                if m:
+                    return int(m.group(1))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if shutil.which("wpctl"):
+        try:
+            p = subprocess.run(
+                ["wpctl", "get-volume", target or "@DEFAULT_AUDIO_SOURCE@"],
+                capture_output=True, text=True, timeout=3, check=False,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+            if p.returncode == 0 and p.stdout:
+                m = re.search(r"Volume:\s*(\d+(?:\.\d+)?)", p.stdout)
+                if m:
+                    return int(round(float(m.group(1)) * 100))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def lower_source_gain_on_overload(target: str | None = None, *, min_percent: int = 25) -> tuple[bool, int | None]:
+    """Automatically step down an overloaded/clipping laptop mic (never below min_percent).
+
+    Prevents Realtek/Intel SOF mics stuck at 100% hardware gain from locking
+    Vision Voice on MIC OVERLOADED forever.
+    """
+    cur = get_source_volume_percent(target)
+    if cur is None or cur <= min_percent:
+        return False, cur
+    if cur > 75:
+        nxt = 60
+    elif cur > 55:
+        nxt = 45
+    elif cur > 38:
+        nxt = 35
+    else:
+        nxt = max(min_percent, cur - 10)
+    if target and not target.isdecimal() and shutil.which("pactl"):
+        try:
+            p = subprocess.run(
+                ["pactl", "set-source-volume", target, f"{nxt}%"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False,
+            )
+            if p.returncode == 0:
+                return True, nxt
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if shutil.which("wpctl"):
+        try:
+            p = subprocess.run(
+                ["wpctl", "set-volume", target or "@DEFAULT_AUDIO_SOURCE@", f"{nxt / 100.0:.2f}"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False,
+            )
+            if p.returncode == 0:
+                return True, nxt
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False, cur
+
+
+def select_best_microphone(
+    preferred: str = "",
+    *,
+    prefer_headset: bool = False,
+    fallback_on_missing: bool = False,
+    sync_default: bool = False,
+) -> str | None:
+    """Select the active physical microphone (never a monitor source).
+
+    - Honors explicit `preferred` device if connected (optionally falls back if unplugged).
+    - When `prefer_headset=True`, automatically prefers Bluetooth earbuds/AirBuds,
+      then wired/USB headsets, then external mics, then the built-in laptop mic.
+    - When `prefer_headset=False` (default), preserves the WirePlumber/Pulse default.
+    """
     physical = [d for d in list_audio_devices("source") if not d.is_monitor]
+    if not physical:
+        return None
     if preferred:
         for d in physical:
             if d.name == preferred or d.description == preferred:
                 return d.name
-        # Do not silently substitute another microphone for an explicitly selected one.
-        return None
+        if not fallback_on_missing:
+            # Do not silently substitute another microphone when caller demands strict pinning.
+            return None
+
+    chosen: AudioDevice | None = None
+    if prefer_headset:
+        # Auto-switch only elevates clearly external devices (bluetooth/headset/usb).
+        external = [d for d in physical if classify_audio_device(d) in {"bluetooth", "headset", "usb"}]
+        if external:
+            chosen = max(external, key=_device_priority)
+            if sync_default:
+                _sync_default_device(chosen.name, "source")
+            return chosen.name
+
     if shutil.which("pactl"):
         try:
             p = subprocess.run(["pactl", "get-default-source"], capture_output=True,
                                text=True, timeout=3, check=False)
-            if p.returncode == 0 and any(d.name == p.stdout.strip() for d in physical):
-                return p.stdout.strip()
+            cur = p.stdout.strip()
+            if p.returncode == 0 and any(d.name == cur for d in physical):
+                return cur
         except (OSError, subprocess.SubprocessError):
             pass
-    return next((d.name for d in physical if d.is_default), physical[0].name if physical else None)
+    return next((d.name for d in physical if d.is_default), physical[0].name)
+
+
+def select_best_speaker(
+    preferred: str = "",
+    *,
+    prefer_headset: bool = False,
+    fallback_on_missing: bool = True,
+) -> str | None:
+    """Select the active playback sink, optionally auto-switching to Bluetooth/wired headphones."""
+    sinks = list_audio_devices("sink")
+    if not sinks:
+        return None
+    if preferred:
+        for d in sinks:
+            if d.name == preferred or d.description == preferred:
+                return d.name
+        if not fallback_on_missing:
+            return None
+    if prefer_headset:
+        external = [d for d in sinks if classify_audio_device(d) in {"bluetooth", "headset", "usb"}]
+        if external:
+            return max(external, key=_device_priority).name
+    return next((d.name for d in sinks if d.is_default), sinks[0].name)
 
 
 def get_source_state(target: str | None = None) -> tuple[bool, bool, str]:
@@ -264,28 +451,39 @@ class PCMStream:
 
     def utterance(self, wait_seconds: float, threshold: float, max_seconds: float = 8.0,
                   cancelled: Callable[[], bool] | None = None,
-                  quiet_observer: Callable[[float], None] | None = None) -> bytes:
-        """Wait for speech, preserve 300ms pre-roll, stop at a 600ms speech endpoint."""
+                  quiet_observer: Callable[[float], None] | None = None,
+                  continue_threshold: float | None = None,
+                  ambient_observer: Callable[[float], None] | None = None) -> bytes:
+        """Wait for speech (using speech-band RMS + hysteresis), keep 300ms pre-roll, stop on 600ms pause."""
         before = deque(maxlen=3)
-        spoken = []
+        spoken: list[bytes] = []
         silent_frames = 0
         overloaded_frames = 0
         wait_frames = max(1, round(wait_seconds * 10))
         max_frames = max(1, round(max_seconds * 10))
+        release_thresh = continue_threshold if continue_threshold is not None else threshold * 0.85
+        # Guard: if a caller explicitly raises threshold above ambient silence, keep release sane.
+        release_thresh = max(0.0, min(threshold, release_thresh))
         while not spoken or len(spoken) < max_frames:
             if cancelled is not None and cancelled():
                 self.flush()
                 return b""
             frame = self.read_frame()
-            level = pcm16_rms(frame)
-            loud = level >= threshold
-            overloaded_frames = overloaded_frames + 1 if level >= 0.75 else 0
+            filtered = highpass_speech_pcm16(frame)
+            level = pcm16_rms(filtered)
+            if ambient_observer is not None:
+                ambient_observer(level)
+            active_thresh = release_thresh if spoken else threshold
+            loud = level >= active_thresh
+            raw_level = pcm16_rms(frame)
+            overloaded_frames = overloaded_frames + 1 if raw_level >= 0.75 else 0
             if overloaded_frames >= 10:
                 return b"".join([*spoken, frame])
             if not spoken:
                 if loud:
                     spoken.extend(before)
                     spoken.append(frame)
+                    # Still observe low ambient frames even when triggered briefly in noisy rooms
                 else:
                     if quiet_observer is not None:
                         quiet_observer(level)
@@ -382,8 +580,78 @@ def record_raw_pcm(
         return b""
 
 
+def highpass_speech_pcm16(pcm_bytes: bytes, cutoff_hz: float = 180.0, sample_rate: int = 16000) -> bytes:
+    """Fast 1st-order high-pass filter removing DC, AC hum, fan rumble, and traffic bass.
+
+    Preserves the human speech formant band (300-3400 Hz) with zero external deps.
+    """
+    count = len(pcm_bytes) // 2
+    if count < 2:
+        return pcm_bytes[: count * 2]
+    rc = 1.0 / (2.0 * math.pi * max(20.0, cutoff_hz))
+    dt = 1.0 / max(1, sample_rate)
+    alpha = rc / (rc + dt)
+    samples = struct.unpack(f"<{count}h", pcm_bytes[: count * 2])
+    out = [0] * count
+    prev_x = float(samples[0])
+    prev_y = 0.0
+    for i in range(1, count):
+        x = float(samples[i])
+        y = alpha * (prev_y + x - prev_x)
+        prev_x = x
+        prev_y = y
+        if y > 32767.0:
+            out[i] = 32767
+        elif y < -32768.0:
+            out[i] = -32768
+        else:
+            out[i] = int(y)
+    return struct.pack(f"<{count}h", *out)
+
+
+def _soft_noise_suppress_pcm16(pcm_bytes: bytes, sample_rate: int = 16000, floor_attenuation: float = 0.50) -> bytes:
+    """Gentle 20ms soft-knee noise attenuation for noisy halls/markets.
+
+    Leaves silent-room clips untouched and never hard-gates speech to digital zero,
+    avoiding choppy artifacts that hurt Whisper and PocketSphinx accuracy.
+    """
+    count = len(pcm_bytes) // 2
+    frame_len = max(1, sample_rate // 50)  # 20 ms
+    if count < frame_len * 4:
+        return pcm_bytes[: count * 2]
+    samples = list(struct.unpack(f"<{count}h", pcm_bytes[: count * 2]))
+    energies: list[float] = []
+    for start in range(0, count - frame_len + 1, frame_len):
+        seg = samples[start : start + frame_len]
+        energies.append(math.sqrt(sum(s * s for s in seg) / frame_len) / 32768.0)
+    ordered = sorted(energies)
+    noise_floor = ordered[max(0, int(len(ordered) * 0.15))]
+    # Silent/clean room — do not alter audio dynamics.
+    if noise_floor < 0.004:
+        return pcm_bytes[: count * 2]
+    gate_low = noise_floor * 1.15
+    gate_high = noise_floor * 1.85
+    span = max(1e-6, gate_high - gate_low)
+    prev_gain = 1.0
+    for idx, start in enumerate(range(0, count - frame_len + 1, frame_len)):
+        rms = energies[idx]
+        if rms <= gate_low:
+            target_gain = floor_attenuation
+        elif rms >= gate_high:
+            target_gain = 1.0
+        else:
+            target_gain = floor_attenuation + (1.0 - floor_attenuation) * ((rms - gate_low) / span)
+        # Smooth gain transition across 20ms frame boundaries to prevent clicks.
+        step = (target_gain - prev_gain) / frame_len
+        for j in range(frame_len):
+            g = prev_gain + step * j
+            samples[start + j] = int(samples[start + j] * g)
+        prev_gain = target_gain
+    return struct.pack(f"<{count}h", *samples)
+
+
 def normalize_pcm16(pcm_bytes: bytes, target_rms: float = 0.08, max_gain: float = 15.0) -> bytes:
-    """Boost quiet laptop-mic speech cleanly toward Whisper's sweet spot without clipping or amplifying pure silence."""
+    """Boost quiet laptop-mic speech cleanly toward Whisper's sweet spot with peak limiting."""
     count = len(pcm_bytes) // 2
     if count == 0:
         return pcm_bytes
@@ -394,8 +662,59 @@ def normalize_pcm16(pcm_bytes: bytes, target_rms: float = 0.08, max_gain: float 
     if gain <= 1.05:
         return pcm_bytes[: count * 2]
     samples = struct.unpack(f"<{count}h", pcm_bytes[: count * 2])
+    peak = max(abs(s) for s in samples)
+    if peak > 0:
+        # Prevent hard clipping on transients/consonants when boosting quiet speech.
+        gain = min(gain, 31000.0 / peak)
+    if gain <= 1.05:
+        return pcm_bytes[: count * 2]
     boosted = [max(-32768, min(32767, int(s * gain))) for s in samples]
     return struct.pack(f"<{count}h", *boosted)
+
+
+def enhance_speech_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
+    """Full environment-adaptive speech cleanup for silent rooms, halls, and noisy markets.
+
+    - Silent room (low noise floor): light 60 Hz DC/mains-hum cut + peak-safe AGC
+      so quiet male/deep voices keep full warmth.
+    - Hall / noisy market: 180 Hz rumble/traffic high-pass -> gentle soft-knee
+      noise suppression (0.50 floor) -> peak-safe AGC.
+    """
+    if len(pcm_bytes) < 64:
+        return pcm_bytes
+    # Estimate raw ambient floor quickly from 20ms frame energies.
+    count = len(pcm_bytes) // 2
+    frame_len = max(1, sample_rate // 50)
+    raw_floor = 0.0
+    if count >= frame_len * 4:
+        samples = struct.unpack(f"<{count}h", pcm_bytes[: count * 2])
+        energies = sorted(
+            math.sqrt(sum(s * s for s in samples[i : i + frame_len]) / frame_len) / 32768.0
+            for i in range(0, count - frame_len + 1, frame_len)
+        )
+        raw_floor = energies[max(0, int(len(energies) * 0.15))]
+    cutoff = 60.0 if raw_floor < 0.004 else 180.0
+    cleaned = highpass_speech_pcm16(pcm_bytes, cutoff_hz=cutoff, sample_rate=sample_rate)
+    if raw_floor >= 0.004:
+        cleaned = _soft_noise_suppress_pcm16(cleaned, sample_rate=sample_rate, floor_attenuation=0.50)
+    return normalize_pcm16(cleaned)
+
+
+def prepare_pcm_clip(raw_pcm: bytes, sample_rate: int = 16000, *,
+                     preroll_pcm: bytes = b"") -> tuple[Path | None, bytes]:
+    """Write a private temporary WAV only after the caller accepts the PCM."""
+    if len(raw_pcm) < 64:
+        return None, b""
+    combined = enhance_speech_pcm16((preroll_pcm + raw_pcm) if preroll_pcm else raw_pcm, sample_rate=sample_rate)
+    fd, tmp_name = tempfile.mkstemp(prefix="vision_rec_", suffix=".wav")
+    os.close(fd)
+    out_path = Path(tmp_name)
+    try:
+        write_wav_pcm16(out_path, combined, sample_rate=sample_rate, channels=1)
+        return out_path, raw_pcm
+    except Exception:
+        out_path.unlink(missing_ok=True)
+        return None, b""
 
 
 def record_clip(
@@ -409,26 +728,55 @@ def record_clip(
     threshold: float = 0.0015,
     cancelled: Callable[[], bool] | None = None,
 ) -> tuple[Path | None, bytes]:
-    """Record a mono 16kHz PCM16 WAV clip (optional pre-roll + auto-gain). Returns (wav_path, raw_pcm)."""
+    """Record a mono 16kHz PCM16 WAV clip (optional pre-roll + speech enhancement). Returns (wav_path, raw_pcm)."""
     raw_pcm = stream.utterance(seconds, threshold, cancelled=cancelled) if stream else record_raw_pcm(seconds, caps, sample_rate=sample_rate, target=target)
     return prepare_pcm_clip(raw_pcm, sample_rate, preroll_pcm=preroll_pcm)
 
 
-def prepare_pcm_clip(raw_pcm: bytes, sample_rate: int = 16000, *,
-                     preroll_pcm: bytes = b"") -> tuple[Path | None, bytes]:
-    """Write a private temporary WAV only after the caller accepts the PCM."""
-    if len(raw_pcm) < 64:
-        return None, b""
-    combined = normalize_pcm16((preroll_pcm + raw_pcm) if preroll_pcm else raw_pcm)
-    fd, tmp_name = tempfile.mkstemp(prefix="vision_rec_", suffix=".wav")
-    os.close(fd)
-    out_path = Path(tmp_name)
+def record_until_silence(
+    *,
+    sample_rate: int = 16000,
+    silence_threshold: float = 500.0,
+    silence_seconds: float = 1.5,
+    startup_silence_seconds: float = 5.0,
+    max_seconds: float = 30.0,
+    chunk_size: int = 1024,
+) -> bytes:
+    """OpenJarvis-style microphone capture using sounddevice.RawInputStream.
+
+    Records 16 kHz mono int16 PCM directly from the default microphone until
+    silence is detected (or startup_silence_seconds elapses with no speech).
+    Returns raw PCM16 bytes (raises RuntimeError if sounddevice is unavailable).
+    """
     try:
-        write_wav_pcm16(out_path, combined, sample_rate=sample_rate, channels=1)
-        return out_path, raw_pcm
-    except Exception:
-        out_path.unlink(missing_ok=True)
-        return None, b""
+        import sounddevice as sd  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError("sounddevice is required for direct voice capture.") from exc
+
+    chunks_per_second = sample_rate / float(chunk_size)
+    silence_chunks = max(1, int(silence_seconds * chunks_per_second))
+    startup_chunks = max(1, int(startup_silence_seconds * chunks_per_second))
+    max_chunks = max(1, int(max_seconds * chunks_per_second))
+
+    frames: list[bytes] = []
+    silence_count = 0
+    has_speech = False
+    with sd.RawInputStream(samplerate=sample_rate, channels=1, dtype="int16", blocksize=chunk_size) as stream:
+        for _ in range(max_chunks):
+            raw, _ = stream.read(chunk_size)
+            data = bytes(raw)
+            frames.append(data)
+            amp = pcm16_rms(data) * 32768.0
+            if amp > silence_threshold:
+                has_speech = True
+                silence_count = 0
+            elif not has_speech and len(frames) >= startup_chunks:
+                break
+            elif has_speech:
+                silence_count += 1
+                if silence_count >= silence_chunks:
+                    break
+    return b"".join(frames)
 
 
 def is_silent_pcm(pcm_bytes: bytes, threshold: float = 0.004) -> bool:

@@ -17,12 +17,16 @@ DEFAULT_PREFS: dict[str, Any] = {
     "wake_enabled": True,
     "allow_short_wake": True,
     "gender": "male",
+    "tts_engine": "auto",  # "auto" | "kokoro" | "piper" | "espeak"
+    "tts_voice_id": "",  # Optional explicit Kokoro voice ID (e.g. bm_george, bf_emma)
+    "tts_speed": 1.0,
     "always_speak": True,
     "speak_progress": True,
     "selected_mic": "",
     "selected_speaker": "",
+    "auto_switch_mic": True,
     "mic_sensitivity": 0.0015,
-    "wake_mode": "battery_saver",  # "battery_saver" | "compatibility"
+    "wake_mode": "compatibility",  # "compatibility" (direct VAD->STT, OpenJarvis-style 100% accent recall) | "battery_saver"
     "wake_sensitivity": "normal",  # "high" | "normal" | "strict"
 }
 
@@ -91,17 +95,26 @@ def load_voice_prefs(prefs_path: Path | None = None) -> dict[str, Any]:
         prefs["allow_short_wake"] = bool(raw.get("allow_short_wake", True))
         gender = str(raw.get("gender", "male")).strip().lower()
         prefs["gender"] = "female" if gender == "female" else "male"
+        engine = str(raw.get("tts_engine", "auto")).strip().lower()
+        prefs["tts_engine"] = engine if engine in {"auto", "kokoro", "piper", "espeak"} else "auto"
+        prefs["tts_voice_id"] = str(raw.get("tts_voice_id", "")).strip()[:64]
+        try:
+            spd = float(raw.get("tts_speed", 1.0))
+            prefs["tts_speed"] = max(0.7, min(1.4, spd))
+        except (TypeError, ValueError):
+            prefs["tts_speed"] = 1.0
         prefs["always_speak"] = bool(raw.get("always_speak", True))
         prefs["speak_progress"] = bool(raw.get("speak_progress", True))
         prefs["selected_mic"] = str(raw.get("selected_mic", "")).strip()[:160]
         prefs["selected_speaker"] = str(raw.get("selected_speaker", "")).strip()[:160]
+        prefs["auto_switch_mic"] = bool(raw.get("auto_switch_mic", True))
         try:
             sens = float(raw.get("mic_sensitivity", 0.0015))
             prefs["mic_sensitivity"] = max(0.0005, min(0.05, sens))
         except (TypeError, ValueError):
             prefs["mic_sensitivity"] = 0.0015
-        mode = str(raw.get("wake_mode", "battery_saver")).strip().lower()
-        prefs["wake_mode"] = mode if mode in {"battery_saver", "compatibility"} else "battery_saver"
+        mode = str(raw.get("wake_mode", "compatibility")).strip().lower()
+        prefs["wake_mode"] = mode if mode in {"battery_saver", "compatibility"} else "compatibility"
         wsens = str(raw.get("wake_sensitivity", "normal")).strip().lower()
         prefs["wake_sensitivity"] = wsens if wsens in {"high", "normal", "strict"} else "normal"
     except Exception:

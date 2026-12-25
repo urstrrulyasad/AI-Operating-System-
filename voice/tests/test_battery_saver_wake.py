@@ -95,14 +95,14 @@ class BatteryWakeTests(unittest.TestCase):
         gate.should_transcribe(b"", "hey vision", False, "normal", "battery_saver")
         self.assertEqual(factory.call_count, 2)
 
-    def test_default_battery_saver_and_invalid_preference(self):
+    def test_default_compatibility_and_invalid_preference(self):
         with tempfile.TemporaryDirectory() as tmp:
             prefs = Path(tmp) / "prefs.json"
-            self.assertEqual(load_voice_prefs(prefs)["wake_mode"], "battery_saver")
-            prefs.write_text('{"wake_mode": "compatibility"}')
             self.assertEqual(load_voice_prefs(prefs)["wake_mode"], "compatibility")
-            prefs.write_text('{"wake_mode": "invalid"}')
+            prefs.write_text('{"wake_mode": "battery_saver"}')
             self.assertEqual(load_voice_prefs(prefs)["wake_mode"], "battery_saver")
+            prefs.write_text('{"wake_mode": "invalid"}')
+            self.assertEqual(load_voice_prefs(prefs)["wake_mode"], "compatibility")
 
     def test_quiet_frames_update_noise_floor_without_reopening_stream(self):
         stream = object.__new__(PCMStream)

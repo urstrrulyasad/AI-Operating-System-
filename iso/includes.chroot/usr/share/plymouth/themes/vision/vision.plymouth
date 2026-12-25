@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Vision OS
+Description=Vision OS boot splash theme (Built by Ansar Shaikh)
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/vision
+ScriptFile=/usr/share/plymouth/themes/vision/vision.script

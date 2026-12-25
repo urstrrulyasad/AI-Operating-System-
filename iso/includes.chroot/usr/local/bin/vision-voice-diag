@@ -53,6 +53,9 @@ run_report() {
     /usr/bin/espeak-ng \
     /usr/bin/pw-record \
     /usr/bin/pw-play \
+    /usr/share/vision/voice/faster-whisper/model.bin \
+    /usr/share/vision/voice/kokoro/kokoro-v1.0.int8.onnx \
+    /usr/share/vision/voice/kokoro/voices-v1.0.bin \
     /usr/share/vision/voice/ggml-tiny.en.bin \
     /usr/share/vision/voice/en_GB-alan-medium.onnx; do
     [[ -e "$f" ]] && echo "OK: $f" || echo "MISSING: $f"
@@ -84,7 +87,7 @@ run_report() {
     TMP_WAV="$(mktemp /tmp/vdiag_XXXXXX.wav)"
     # Use the same selected physical source as Vision, rather than accidentally
     # testing another microphone or monitor. Select a target only if valid.
-    TARGET=$(/opt/vision/venv/bin/python -c 'from vision_voice.prefs import load_voice_prefs; from vision_voice.audio_io import select_best_microphone; print(select_best_microphone(str(load_voice_prefs().get("selected_mic", ""))) or "")' 2>/dev/null || true)
+    TARGET=$(/opt/vision/venv/bin/python -c 'from vision_voice.prefs import load_voice_prefs; from vision_voice.audio_io import select_best_microphone; p=load_voice_prefs(); a=bool(p.get("auto_switch_mic", True)); print(select_best_microphone(str(p.get("selected_mic", "")), prefer_headset=a, fallback_on_missing=a) or "")' 2>/dev/null || true)
     if [[ -n "$TARGET" ]]; then
       echo "Selected microphone: $TARGET"
       timeout 4 pw-record --raw --rate 16000 --channels 1 --format s16 --target "$TARGET" - > "$TMP_RAW" 2>/dev/null || true
@@ -120,11 +123,11 @@ PY
 
   if [[ "$TEST_TTS" -eq 1 ]]; then
     echo ""
-    echo "--- Active Speaker Test (Piper --raw + pw-play --raw) ---"
-    if echo "Vision audio test successful." | /opt/vision/venv/bin/piper --model /usr/share/vision/voice/en_GB-alan-medium.onnx --output-raw 2>/dev/null | pw-play --raw --rate 22050 --channels 1 --format s16 - 2>/dev/null; then
-      echo "Piper + pw-play --raw: OK"
+    echo "--- Active Speaker Test (Kokoro -> Piper -> espeak-ng) ---"
+    if /opt/vision/venv/bin/python -c 'from vision_voice.tts import PiperTTS; t=PiperTTS("/usr/share/vision/voice/en_GB-alan-medium.onnx"); n=t.speak("Vision audio test successful."); print(f"Active TTS engine={t.last_engine} spoken={n}"); raise SystemExit(0 if n else 1)' 2>/dev/null; then
+      echo "Unified Vision TTS: OK"
     elif espeak-ng "Vision fallback audio test successful." 2>/dev/null; then
-      echo "Piper failed; espeak-ng fallback: OK"
+      echo "Unified TTS failed; espeak-ng fallback: OK"
     else
       echo "TTS PLAYBACK FAILED"
     fi

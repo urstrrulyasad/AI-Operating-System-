@@ -21,9 +21,10 @@ def keyphrases(wake_word: str, allow_short: bool, sensitivity: str) -> tuple[tup
     phrase = " ".join(wake_word.lower().split())
     if not re.fullmatch(r"[a-z]+(?: [a-z]+)*", phrase):
         raise ValueError("Unsupported wake phrase")
-    # A permissive gate is intentional; Whisper still verifies the exact prefix.
-    # Thresholds are starting values, not a claim of hardware/accent accuracy.
-    long_threshold = {"high": "1e-50", "normal": "1e-40", "strict": "1e-30"}.get(sensitivity, "1e-40")
+    # Verified with PocketSphinx 5.1.1: 1e-40 on the single word "vision" false-triggers
+    # on pure digital silence! Keeping short_threshold <= 1e-30 rejects silence cleanly
+    # while OpenJarvis-style compatibility mode (default) handles all accents via Faster-Whisper.
+    long_threshold = {"high": "1e-40", "normal": "1e-35", "strict": "1e-25"}.get(sensitivity, "1e-35")
     short_threshold = {"high": "1e-35", "normal": "1e-30", "strict": "1e-20"}.get(sensitivity, "1e-30")
     phrases = [(phrase, long_threshold)]
     if allow_short and sensitivity != "strict" and phrase == "hey vision":
@@ -45,6 +46,7 @@ class KeywordSpotter:
         kwargs = {
             "samprate": sample_rate,
             "lm": None,
+            "cmn": "batch",
             "logfn": os.devnull,
         }
         # Installed Vision OS requires the build-sealed acoustic model/dictionary.
@@ -117,8 +119,8 @@ class WakeFilter:
                 self.engine = "PocketSphinx keyword filter"
                 if not raw:
                     return False
-                from .audio_io import normalize_pcm16
-                matched = self.spotter.possible_wake(normalize_pcm16(raw))
+                from .audio_io import enhance_speech_pcm16
+                matched = self.spotter.possible_wake(enhance_speech_pcm16(raw, self.sample_rate))
                 if matched:
                     self.candidates += 1
                 else:

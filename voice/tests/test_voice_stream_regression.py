@@ -28,9 +28,11 @@ class VoiceStreamTests(unittest.TestCase):
             self.assertIsNone(select_best_microphone("unplugged"))
 
     def test_long_utterance_and_followup_retained(self):
+        import math
         silence = b"\0" * 3200
-        speech = struct.pack("<1600h", *([200] * 1600))
-        followup = struct.pack("<1600h", *([400] * 1600))
+        # Use speech-band (1 kHz) oscillating tones — real DC offset is rejected by the high-pass filter.
+        speech = struct.pack("<1600h", *(int(300 * math.sin(2 * math.pi * 1000 * i / 16000)) for i in range(1600)))
+        followup = struct.pack("<1600h", *(int(600 * math.sin(2 * math.pi * 1000 * i / 16000)) for i in range(1600)))
         frames = iter([silence]*3 + [speech]*45 + [silence]*6 + [followup]*10 + [silence]*6)
         stream = object.__new__(PCMStream)
         stream.read_frame = lambda: next(frames)

@@ -237,12 +237,16 @@ DEFAULT_VOICE_PREFS: dict[str, object] = {
     "wake_enabled": True,
     "allow_short_wake": True,
     "gender": "male",
+    "tts_engine": "auto",
+    "tts_voice_id": "",
+    "tts_speed": 1.0,
     "always_speak": True,
     "speak_progress": True,
     "selected_mic": "",
     "selected_speaker": "",
+    "auto_switch_mic": True,
     "mic_sensitivity": 0.0015,
-    "wake_mode": "battery_saver",
+    "wake_mode": "compatibility",
     "wake_sensitivity": "normal",
 }
 
@@ -254,20 +258,29 @@ def load_voice_prefs() -> dict[str, object]:
     try:
         raw = json.loads(VOICE_PREFS_PATH.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
+            prefs.update(raw)
             prefs["enabled"] = bool(raw.get("enabled", True))
             prefs["wake_enabled"] = bool(raw.get("wake_enabled", True))
             prefs["allow_short_wake"] = bool(raw.get("allow_short_wake", True))
             prefs["gender"] = "female" if str(raw.get("gender", "male")).lower() == "female" else "male"
+            eng = str(raw.get("tts_engine", "auto")).lower()
+            prefs["tts_engine"] = eng if eng in {"auto", "kokoro", "piper", "espeak"} else "auto"
+            prefs["tts_voice_id"] = str(raw.get("tts_voice_id", "")).strip()[:64]
+            try:
+                prefs["tts_speed"] = max(0.7, min(1.4, float(raw.get("tts_speed", 1.0))))
+            except (TypeError, ValueError):
+                prefs["tts_speed"] = 1.0
             prefs["always_speak"] = bool(raw.get("always_speak", True))
             prefs["speak_progress"] = bool(raw.get("speak_progress", True))
             prefs["selected_mic"] = str(raw.get("selected_mic", ""))
             prefs["selected_speaker"] = str(raw.get("selected_speaker", ""))
+            prefs["auto_switch_mic"] = bool(raw.get("auto_switch_mic", True))
             try:
                 prefs["mic_sensitivity"] = max(0.0005, min(0.05, float(raw.get("mic_sensitivity", 0.0015))))
             except (TypeError, ValueError):
                 pass
-            wake_mode = str(raw.get("wake_mode", "battery_saver")).lower()
-            prefs["wake_mode"] = wake_mode if wake_mode in {"battery_saver", "compatibility"} else "battery_saver"
+            wake_mode = str(raw.get("wake_mode", "compatibility")).lower()
+            prefs["wake_mode"] = wake_mode if wake_mode in {"battery_saver", "compatibility"} else "compatibility"
             ws = str(raw.get("wake_sensitivity", "normal")).lower()
             prefs["wake_sensitivity"] = ws if ws in {"high", "normal", "strict"} else "normal"
     except Exception:
@@ -276,7 +289,7 @@ def load_voice_prefs() -> dict[str, object]:
 
 
 def save_voice_prefs(prefs: dict[str, object]) -> None:
-    merged = dict(DEFAULT_VOICE_PREFS)
+    merged = load_voice_prefs()
     merged.update(prefs)
     VOICE_PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = VOICE_PREFS_PATH.with_suffix(".tmp")
@@ -346,7 +359,7 @@ def format_voice_diag_summary(st: dict[str, object]) -> str:
     lines = [
         f"Readiness: {rd}",
         f"State: {st.get('state', 'UNKNOWN')}  •  PipeWire: {'OK' if st.get('pipewire_ok') else 'OFF'}  •  Vision Core: {'OK' if st.get('daemon_ok') else 'OFF'}",
-        f"Whisper STT: {'OK' if st.get('whisper_ok') else 'MISSING'}  •  Piper TTS: {'OK' if st.get('piper_ok') else 'FALLBACK'}  •  espeak-ng: {'OK' if st.get('espeak_ok') else 'MISSING'}",
+        f"STT: {st.get('stt_engine', 'whisper.cpp')} ({'OK' if st.get('whisper_ok') else 'MISSING'})  •  TTS: {st.get('tts_engine', 'unavailable')} (Kokoro: {'OK' if st.get('kokoro_ok') else 'OFF'}, Piper: {'OK' if st.get('piper_ok') else 'OFF'}, espeak: {'OK' if st.get('espeak_ok') else 'OFF'})",
         f"Mic: {st.get('selected_mic', 'auto')}  •  Muted: {'YES' if st.get('mic_muted') else 'NO'}  •  Level RMS: {st.get('last_rms', 0)}",
         f"Input quality: {st.get('audio_quality', 'Not tested')}  •  Clipping: {st.get('last_clipped_percent', 0)}%",
         f"Wake engine: {st.get('wake_engine', 'Initializing')}  •  Filter rejected: {st.get('keyword_rejections', 0)}  •  Whisper runs: {st.get('whisper_runs', 0)}",
@@ -363,11 +376,15 @@ def format_voice_diag_summary(st: dict[str, object]) -> str:
 
 def test_speak_voice(gender: str) -> None:
     msg = "Hello, I am Vision. Your voice setting is active."
-    piper_bin = Path("/opt/vision/venv/bin/piper")
-    model = Path("/usr/share/vision/voice/en_GB-alan-medium.onnx")
-    if gender == "male" and piper_bin.is_file() and model.is_file() and shutil.which("pw-play"):
-        cmd = f"printf '%s\\n' {msg!r} | {piper_bin} --model {model} --output-raw 2>/dev/null | pw-play --raw --rate 22050 --channels 1 --format s16 - 2>/dev/null || espeak-ng -v en-gb+m3 -s 162 {msg!r}"
-        subprocess.Popen(["sh", "-c", cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    py_bin = Path("/opt/vision/venv/bin/python")
+    if py_bin.is_file():
+        script = (
+            "from vision_voice.tts import PiperTTS; "
+            "t=PiperTTS('/usr/share/vision/voice/en_GB-alan-medium.onnx'); "
+            f"ok=t.speak({msg!r}); "
+            "raise SystemExit(0 if ok else 1)"
+        )
+        subprocess.Popen([str(py_bin), "-c", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     elif shutil.which("espeak-ng"):
         voice = "en-gb+f3" if gender == "female" else "en-gb+m3"
         subprocess.Popen(["espeak-ng", "-v", voice, "-s", "162", msg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -609,8 +626,8 @@ def main() -> int:
     wsens_combo.set_active_id(str(vprefs["wake_sensitivity"]))
 
     wake_mode_combo = Gtk.ComboBoxText()
+    wake_mode_combo.append("compatibility", "Compatibility · Direct neural wake recognition (recommended)")
     wake_mode_combo.append("battery_saver", "Battery saver · offline keyword filter")
-    wake_mode_combo.append("compatibility", "Compatibility · Whisper wake recognition")
     wake_mode_combo.set_active_id(str(vprefs["wake_mode"]))
 
     mic_combo = Gtk.ComboBoxText()
@@ -650,7 +667,7 @@ def main() -> int:
             "selected_mic": mic_combo.get_active_id() or "",
             "selected_speaker": spk_combo.get_active_id() or "",
             "mic_sensitivity": round(sens_scale.get_value(), 4),
-            "wake_mode": wake_mode_combo.get_active_id() or "battery_saver",
+            "wake_mode": wake_mode_combo.get_active_id() or "compatibility",
             "wake_sensitivity": wsens_combo.get_active_id() or "normal",
         })
         voice_lbl.set_text(format_voice_diag_summary(read_voice_runtime_status()))
@@ -691,7 +708,7 @@ def main() -> int:
         cb_short_wake.set_active(True)
         voice_combo.set_active_id("male")
         wsens_combo.set_active_id("normal")
-        wake_mode_combo.set_active_id("battery_saver")
+        wake_mode_combo.set_active_id("compatibility")
         mic_combo.set_active_id("")
         spk_combo.set_active_id("")
         sens_scale.set_value(0.0015)

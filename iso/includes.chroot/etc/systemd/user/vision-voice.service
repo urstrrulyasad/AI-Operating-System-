@@ -11,11 +11,13 @@ Environment=PATH=/opt/vision/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=VISION_CONFIG_PATH=/usr/share/vision/model.toml
 Environment=PYTHONUNBUFFERED=1
 Environment=VISION_DESKTOP_SESSION=1
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
 ExecStart=/opt/vision/venv/bin/vision-voice
 Restart=on-failure
 RestartSec=3
-MemoryMax=512M
-TasksMax=48
+MemoryMax=768M
+TasksMax=64
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 StandardOutput=journal
 StandardError=journal

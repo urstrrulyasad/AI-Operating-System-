@@ -18,8 +18,8 @@ DEFAULT_CONFIG_PATH = SEALED_ROOT / "model.toml"
 
 @dataclass(frozen=True)
 class ModelConfig:
-    id: str = "vision-default-qwen2.5-1.5b-q4_k_m"
-    preset: str = "qwen2.5-1.5b"
+    id: str = "vision-default-qwen2.5-3b-q4_k_m"
+    preset: str = "qwen2.5-3b"
     file: str = "/usr/share/vision/model/vision-llm.gguf"
     backend: str = "llama-server"
     host: str = "127.0.0.1"

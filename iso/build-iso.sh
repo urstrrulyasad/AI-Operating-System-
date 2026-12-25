@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Full reproducible Vision OS ISO build (runs inside iso/Dockerfile container).
 # Supports:
-#   VISION_LLM_PRESET=qwen2.5-1.5b|qwen3-0.6b
+#   VISION_LLM_PRESET=qwen2.5-3b|qwen2.5-1.5b|qwen3-0.6b
 #   VISION_KERNEL_SOURCE=trixie|backports|deb
 #   VISION_CPU_ARCH=avx2|sse42
 
@@ -14,7 +14,7 @@ CACHE_ROOTFS="${CACHE_BASE}/vision-rootfs"
 DIST_DIR="${REPO_ROOT}/dist"
 ISO_NAME="vision-os-amd64.iso"
 
-PRESET="${VISION_LLM_PRESET:-qwen2.5-1.5b}"
+PRESET="${VISION_LLM_PRESET:-qwen2.5-3b}"
 KERNEL_SOURCE="${VISION_KERNEL_SOURCE:-trixie}"
 
 mkdir -p "${WORK_DIR}" "${CACHE_ROOTFS}" "${DIST_DIR}"
@@ -22,7 +22,11 @@ mkdir -p "${WORK_DIR}" "${CACHE_ROOTFS}" "${DIST_DIR}"
 echo "[build-iso] Step 1/6: Ensure starter LLM & offline voice models..."
 MODEL_CACHE="${CACHE_BASE}/model-pack"
 mkdir -p "${MODEL_CACHE}/voice"
-if [[ -f "${MODEL_CACHE}/vision-llm.gguf" ]]; then
+PRESET_CACHE_FILE="${MODEL_CACHE}/${PRESET}-instruct-q4_k_m.gguf"
+if [[ -f "${PRESET_CACHE_FILE}" ]]; then
+  echo "[build-iso] Using cached ${PRESET_CACHE_FILE}"
+  MODEL_SRC_FILE="${PRESET_CACHE_FILE}"
+elif [[ "${PRESET}" == "qwen2.5-1.5b" && -f "${MODEL_CACHE}/vision-llm.gguf" ]]; then
   echo "[build-iso] Using cached ${MODEL_CACHE}/vision-llm.gguf"
   MODEL_SRC_FILE="${MODEL_CACHE}/vision-llm.gguf"
 else
@@ -112,9 +116,9 @@ cat > config/hooks/live/0100-vision-setup.hook.chroot <<'HOOK'
 #!/bin/sh
 set -e
 # Create unprivileged user + writable runtime data dir
-id vision >/dev/null 2>&1 || useradd -m -s /bin/bash -G audio,video,netdev vision
+id vision >/dev/null 2>&1 || useradd -m -s /bin/bash -G audio,video,netdev,input vision
 getent group vision-desktop >/dev/null || groupadd --system vision-desktop
-usermod -aG vision-desktop vision
+usermod -aG vision-desktop,input vision
 mkdir -p /var/lib/vision /opt/vision/venv /run/vision
 chown -R vision:vision /var/lib/vision
 
@@ -130,6 +134,25 @@ printf '%s  %s\n' '38ff34e47b35f0caa1b58939806c4ab86c234a13536299c8c929a3cb45761
 rm -rf "$KWS_WHEEL_DIR"
 /opt/vision/venv/bin/pip install --no-cache-dir /opt/vision-src/daemon /opt/vision-src/voice
 /opt/vision/venv/bin/pip install --no-cache-dir "piper-tts>=1.2.0" || echo "[vision-setup] WARNING: piper-tts unavailable for Python 3.13; espeak-ng fallback active."
+# OpenJarvis's exact local offline STT backend: faster-whisper (CTranslate2 int8 CPU) + pre-bundled tiny.en model.
+/opt/vision/venv/bin/pip install --no-cache-dir --only-binary=:all: "faster-whisper>=1.2.0" "av<19" || echo "[vision-setup] WARNING: faster-whisper unavailable; whisper-cli fallback active."
+if /opt/vision/venv/bin/python -c "import faster_whisper" >/dev/null 2>&1 && [ ! -f /usr/share/vision/voice/faster-whisper/model.bin ]; then
+  mkdir -p /usr/share/vision/voice/faster-whisper
+  /opt/vision/venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-tiny.en', local_dir='/usr/share/vision/voice/faster-whisper', allow_patterns=['model.bin','config.json','tokenizer.json','vocabulary.*'])" || echo "[vision-setup] WARNING: could not pre-bundle faster-whisper model."
+fi
+# OpenJarvis's exact local neural TTS model (Kokoro-82M) via Python 3.13-compatible kokoro-onnx (int8 CPU).
+/opt/vision/venv/bin/pip install --no-cache-dir --only-binary=:all: "kokoro-onnx>=0.4.0" || echo "[vision-setup] WARNING: kokoro-onnx unavailable; Piper fallback active."
+if /opt/vision/venv/bin/python -c "import kokoro_onnx" >/dev/null 2>&1 && { [ ! -f /usr/share/vision/voice/kokoro/kokoro-v1.0.int8.onnx ] || [ ! -f /usr/share/vision/voice/kokoro/voices-v1.0.bin ]; }; then
+  mkdir -p /usr/share/vision/voice/kokoro
+  if curl -fsSL "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx" -o /usr/share/vision/voice/kokoro/kokoro-v1.0.int8.onnx.tmp && \
+     curl -fsSL "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin" -o /usr/share/vision/voice/kokoro/voices-v1.0.bin.tmp; then
+    mv -f /usr/share/vision/voice/kokoro/kokoro-v1.0.int8.onnx.tmp /usr/share/vision/voice/kokoro/kokoro-v1.0.int8.onnx
+    mv -f /usr/share/vision/voice/kokoro/voices-v1.0.bin.tmp /usr/share/vision/voice/kokoro/voices-v1.0.bin
+  else
+    rm -f /usr/share/vision/voice/kokoro/*.tmp
+    echo "[vision-setup] WARNING: could not pre-bundle Kokoro ONNX voice models; Piper fallback active."
+  fi
+fi
 # Stage and exercise the offline keyword model before the manifest is generated.
 # Use only the packaged, version-pinned local assets (no runtime downloads).
 /opt/vision/venv/bin/python -m vision_voice.keyword_spotter
@@ -182,7 +205,7 @@ cp -f /usr/share/applications/install-vision-os.desktop /home/vision/Desktop/
 chmod 0755 /home/vision/Desktop/install-vision-os.desktop
 chown -R vision:vision /home/vision
 [ -f /etc/xdg/labwc/autostart ] && chmod 0755 /etc/xdg/labwc/autostart
-chmod 0755 /usr/local/lib/vision/launch-hud.sh /usr/local/lib/vision/post-install.sh /usr/local/lib/vision/auto-driver-setup.sh /usr/local/lib/vision/install-app-with-retry.sh /usr/local/bin/vision-installer /usr/local/bin/vision-welcome /usr/local/bin/vision-toggle-motion /usr/local/bin/vision-control-center /usr/local/bin/vision-store /usr/local/bin/vision-app-diag /usr/local/bin/vision-learning-center /usr/local/bin/vision-network
+chmod 0755 /usr/local/lib/vision/launch-hud.sh /usr/local/lib/vision/post-install.sh /usr/local/lib/vision/auto-driver-setup.sh /usr/local/lib/vision/install-app-with-retry.sh /usr/local/bin/vision-installer /usr/local/bin/vision-welcome /usr/local/bin/vision-toggle-motion /usr/local/bin/vision-control-center /usr/local/bin/vision-store /usr/local/bin/vision-app-diag /usr/local/bin/vision-learning-center /usr/local/bin/vision-network /usr/local/bin/vision-gui-helper
 /usr/bin/python3 /usr/local/bin/vision-network --check-dependencies
 
 # Install Sublime Text as default text editor (official GPG-signed APT repo, TLS verified; mousepad stays fallback)
@@ -226,6 +249,12 @@ fi
 # Hide Debian's default live installer icon & unused Thunar Bulk Rename launcher
 rm -f /etc/xdg/autostart/calamares-desktop-icon.desktop /usr/share/applications/calamares-install-debian.desktop /usr/share/applications/thunar-bulk-rename.desktop
 
+# Enable Vision OS Plymouth boot splash logo (Live USB & initramfs)
+if command -v plymouth-set-default-theme >/dev/null 2>&1 && [ -f /usr/share/plymouth/themes/vision/vision.plymouth ]; then
+  plymouth-set-default-theme -R vision || plymouth-set-default-theme vision || true
+  echo "[vision-setup] Plymouth boot splash theme set to: vision"
+fi
+
 # Enable Vision systemd units & macOS-style OOM desktop protection
 # Unified user voice service runs under the active desktop user (Live USB, installed user & new accounts).
 systemctl enable NetworkManager earlyoom vision-verify vision-llm vision-daemon
@@ -233,6 +262,9 @@ systemctl disable vision-voice >/dev/null 2>&1 || true
 mkdir -p /etc/systemd/user/default.target.wants
 if [ -f /etc/systemd/user/vision-voice.service ]; then
   ln -sf /etc/systemd/user/vision-voice.service /etc/systemd/user/default.target.wants/vision-voice.service
+fi
+if [ -f /etc/systemd/user/ydotoold.service ] && [ -x /usr/bin/ydotoold ]; then
+  ln -sf /etc/systemd/user/ydotoold.service /etc/systemd/user/default.target.wants/ydotoold.service
 fi
 
 # Brand OS identity (preserve VERSION_CODENAME=trixie & ID_LIKE=debian for apt compatibility)

@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .guardrails import strip_credentials
+
 MAX_CONVERSATION_ROWS = 2000
 MAX_AUDIT_ROWS = 10000
 
@@ -26,7 +28,7 @@ def redact_secrets(text: str) -> str:
     out = text
     for pat, repl in SECRET_REDACT_PATTERNS:
         out = pat.sub(repl, out)
-    return out
+    return strip_credentials(out)
 
 
 class VisionMemory:

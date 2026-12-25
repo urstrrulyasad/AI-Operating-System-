@@ -20,6 +20,7 @@ SOCKET_PATH = Path("/run/vision/desktop.sock")
 SESSION_TOOLS = frozenset({
     "app_launch", "window_list", "window_control", "system_volume",
     "system_brightness", "clipboard_read", "clipboard_write", "notify_send",
+    "gui_inspect", "gui_click_element", "gui_type", "gui_hotkey", "gui_scroll",
 })
 MAX_MESSAGE = 128 * 1024
 

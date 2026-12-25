@@ -1,0 +1,170 @@
+# Vision OS — Plymouth Boot Splash Script
+# Displays the Vision OS metallic V logo on a deep obsidian background with an
+# animated crimson reactor progress bar and LUKS password prompt support.
+
+Window.SetBackgroundTopColor(0.02, 0.02, 0.03);
+Window.SetBackgroundBottomColor(0.04, 0.01, 0.02);
+
+screen_w = Window.GetWidth();
+screen_h = Window.GetHeight();
+cx = screen_w / 2;
+cy = screen_h / 2;
+
+# 1. Centered Vision OS Logo
+logo.image = Image("logo.png");
+logo.sprite = Sprite(logo.image);
+logo_w = logo.image.GetWidth();
+logo_h = logo.image.GetHeight();
+logo.sprite.SetX(cx - logo_w / 2);
+logo.sprite.SetY(cy - logo_h / 2 - 42);
+logo.sprite.SetZ(10);
+logo.sprite.SetOpacity(1);
+
+# 2. Brand Title & Tagline (built-in Plymouth text rendering)
+title.image = Image.Text("VISION OS", 0.96, 0.96, 0.98, 1.0, "Inter Bold 22");
+if (!title.image) {
+    title.image = Image.Text("VISION OS", 0.96, 0.96, 0.98, 1.0);
+}
+title.sprite = Sprite(title.image);
+title.sprite.SetX(cx - title.image.GetWidth() / 2);
+title.sprite.SetY(cy + logo_h / 2 - 22);
+title.sprite.SetZ(10);
+
+sub.image = Image.Text("Intelligence. Built In.   •   Built by Ansar Shaikh", 0.63, 0.63, 0.67, 1.0, "Inter 11");
+if (!sub.image) {
+    sub.image = Image.Text("Intelligence. Built In. - Built by Ansar Shaikh", 0.63, 0.63, 0.67, 1.0);
+}
+sub.sprite = Sprite(sub.image);
+sub.sprite.SetX(cx - sub.image.GetWidth() / 2);
+sub.sprite.SetY(cy + logo_h / 2 + 12);
+sub.sprite.SetZ(10);
+
+# 3. Animated Crimson Reactor Progress Bar (procedural — zero extra PNG bloat)
+bar_w = Math.Min(260, Math.Max(160, screen_w / 5));
+bar_h = 4;
+bar_x = cx - bar_w / 2;
+bar_y = cy + logo_h / 2 + 48;
+
+track.image = Image.Solid(0.16, 0.16, 0.19, 1.0);
+track.sprite = Sprite(track.image);
+track.sprite.SetX(bar_x);
+track.sprite.SetY(bar_y);
+track.sprite.SetWidth(bar_w);
+track.sprite.SetHeight(bar_h);
+track.sprite.SetZ(5);
+
+fill.image = Image.Solid(0.88, 0.11, 0.28, 1.0);
+fill.sprite = Sprite(fill.image);
+fill.sprite.SetX(bar_x);
+fill.sprite.SetY(bar_y);
+fill.sprite.SetWidth(36);
+fill.sprite.SetHeight(bar_h);
+fill.sprite.SetZ(6);
+
+pulse.image = Image.Solid(1.0, 0.12, 0.24, 0.9);
+pulse.sprite = Sprite(pulse.image);
+pulse.sprite.SetY(bar_y);
+pulse.sprite.SetHeight(bar_h);
+pulse.sprite.SetWidth(48);
+pulse.sprite.SetZ(7);
+
+global.tick = 0;
+global.progress = 0.0;
+global.has_progress = 0;
+
+fun refresh_cb() {
+    global.tick = global.tick + 1;
+    # Gentle breathing opacity on the logo (0.88 .. 1.0)
+    breathe = 0.94 + 0.06 * Math.Sin(global.tick * 0.07);
+    logo.sprite.SetOpacity(breathe);
+
+    if (global.has_progress == 1) {
+        w = Math.Max(16, bar_w * Math.Min(1.0, global.progress));
+        fill.sprite.SetWidth(w);
+        fill.sprite.SetX(bar_x);
+        pulse.sprite.SetOpacity(0);
+    } else {
+        # Smooth sweeping crimson pulse before boot_progress arrives
+        span = bar_w - 48;
+        offset = ((Math.Sin(global.tick * 0.08) + 1.0) / 2.0) * span;
+        pulse.sprite.SetX(bar_x + offset);
+        pulse.sprite.SetOpacity(0.95);
+        fill.sprite.SetWidth(0);
+    }
+}
+Plymouth.SetRefreshFunction(refresh_cb);
+
+fun boot_progress_cb(duration, progress) {
+    global.has_progress = 1;
+    global.progress = progress;
+    w = Math.Max(16, bar_w * Math.Min(1.0, progress));
+    fill.sprite.SetWidth(w);
+}
+Plymouth.SetBootProgressFunction(boot_progress_cb);
+
+# 4. Status / Message line
+msg.sprite = Sprite();
+msg.sprite.SetZ(12);
+fun message_cb(text) {
+    if (text && text != "") {
+        msg.image = Image.Text(text, 0.72, 0.72, 0.76, 1.0);
+        msg.sprite.SetImage(msg.image);
+        msg.sprite.SetX(cx - msg.image.GetWidth() / 2);
+        msg.sprite.SetY(bar_y + 20);
+        msg.sprite.SetOpacity(1);
+    } else {
+        msg.sprite.SetOpacity(0);
+    }
+}
+Plymouth.SetMessageFunction(message_cb);
+
+# 5. LUKS Full-Disk Encryption Password Prompt
+prompt.sprite = Sprite();
+prompt.sprite.SetZ(15);
+dots.sprite = Sprite();
+dots.sprite.SetZ(15);
+
+fun display_normal_cb() {
+    prompt.sprite.SetOpacity(0);
+    dots.sprite.SetOpacity(0);
+}
+Plymouth.SetDisplayNormalFunction(display_normal_cb);
+
+fun display_password_cb(prompt_text, bullets) {
+    label = prompt_text;
+    if (!label || label == "") {
+        label = "Enter disk unlock passphrase:";
+    }
+    p_img = Image.Text(label, 0.94, 0.94, 0.96, 1.0);
+    prompt.sprite.SetImage(p_img);
+    prompt.sprite.SetX(cx - p_img.GetWidth() / 2);
+    prompt.sprite.SetY(bar_y + 28);
+    prompt.sprite.SetOpacity(1);
+
+    bullet_str = "";
+    for (i = 0; i < bullets; i++) {
+        bullet_str = bullet_str + "• ";
+    }
+    if (bullet_str == "") {
+        bullet_str = "_";
+    }
+    d_img = Image.Text(bullet_str, 0.95, 0.25, 0.37, 1.0);
+    dots.sprite.SetImage(d_img);
+    dots.sprite.SetX(cx - d_img.GetWidth() / 2);
+    dots.sprite.SetY(bar_y + 54);
+    dots.sprite.SetOpacity(1);
+}
+Plymouth.SetDisplayPasswordFunction(display_password_cb);
+
+fun quit_cb() {
+    logo.sprite.SetOpacity(0);
+    title.sprite.SetOpacity(0);
+    sub.sprite.SetOpacity(0);
+    track.sprite.SetOpacity(0);
+    fill.sprite.SetOpacity(0);
+    pulse.sprite.SetOpacity(0);
+    msg.sprite.SetOpacity(0);
+    prompt.sprite.SetOpacity(0);
+    dots.sprite.SetOpacity(0);
+}
+Plymouth.SetQuitFunction(quit_cb);

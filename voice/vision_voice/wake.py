@@ -69,24 +69,63 @@ def wav_has_speech(wav_path: Path, threshold: float = 0.0015) -> bool:
 
 
 class AdaptiveNoiseFloor:
-    """Tracks recent ambient RMS levels so noisy rooms don't constantly trigger STT."""
+    """Environment-adaptive noise floor (silent room, open hall, noisy market).
 
-    def __init__(self, base_threshold: float = 0.0015, window: int = 12) -> None:
+    Uses a 25th-percentile (minimum-statistics) window over recent 100 ms
+    speech-band RMS frames so background tracking keeps working even when a
+    crowded room or market never drops to true silence.
+    """
+
+    def __init__(self, base_threshold: float = 0.0015, window: int = 30) -> None:
         self.base_threshold = base_threshold
-        self._samples: deque[float] = deque(maxlen=window)
+        self._samples: deque[float] = deque(maxlen=max(8, window))
 
     def update(self, rms: float) -> None:
-        if 0.0 <= rms <= 0.08:
+        if 0.0 <= rms <= 0.25:
             self._samples.append(rms)
+
+    @property
+    def floor(self) -> float:
+        """Estimated ambient noise floor RMS (25th percentile of recent frames)."""
+        if len(self._samples) < 4:
+            return 0.0
+        ordered = sorted(self._samples)
+        idx = max(0, len(ordered) // 4)
+        return ordered[idx]
+
+    @property
+    def environment(self) -> str:
+        """Classify current acoustic environment from the estimated noise floor."""
+        fl = self.floor
+        if fl < 0.004:
+            return "silent"
+        if fl < 0.015:
+            return "normal"
+        if fl < 0.04:
+            return "hall"
+        return "noisy"
 
     def threshold(self, user_sensitivity: float | None = None) -> float:
         base = user_sensitivity if user_sensitivity is not None else self.base_threshold
-        if len(self._samples) < 4:
+        fl = self.floor
+        if fl <= 0.0:
             return base
-        ordered = sorted(self._samples)
-        median = ordered[len(ordered) // 2]
-        # Adapt gently above ambient floor while keeping quiet normal speech audible.
-        return max(base, min(0.012, median * 1.2))
+        # Scale SNR margin gently by environment:
+        # - silent room: keep base sensitivity so quiet/whispered speech triggers cleanly
+        # - normal / open hall: 1.45x floor rejects chatter & echo tail
+        # - noisy market / street: 1.60x floor prevents stuck-open ambient capture
+        if fl < 0.004:
+            adaptive = fl * 1.25
+        elif fl < 0.04:
+            adaptive = fl * 1.45
+        else:
+            adaptive = fl * 1.60
+        return max(base, min(0.28, adaptive))
+
+    def continue_threshold(self, user_sensitivity: float | None = None) -> float:
+        """Slightly lower release threshold (hysteresis) so words aren't clipped in halls."""
+        base = user_sensitivity if user_sensitivity is not None else self.base_threshold
+        return max(base, self.threshold(user_sensitivity) * 0.85)
 
 
 def match_wake_word(

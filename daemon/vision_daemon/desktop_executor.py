@@ -18,6 +18,7 @@ from .app_discovery import discover_apps, launch_discovered_app
 from .app_installer import APT_NAME_RE, FLATPAK_ID_RE, InstallPlan, launch_install_terminal
 from .desktop_broker import MAX_MESSAGE, SESSION_TOOLS, SOCKET_PATH, active_local_uid, peer_uid
 from .desktop_env import resolve_desktop_env
+from . import gui_control
 from .tools import build_default_registry
 
 
@@ -62,6 +63,45 @@ async def execute_operation(operation: str, arguments: Any) -> dict[str, Any]:
             result["pending"] = True
             result["summary"] = f"Installer opened for {name}; installation is not yet verified."
         return result
+    if operation == "gui_inspect":
+        allow_ocr = bool(arguments.get("allow_ocr_fallback", True))
+        return await asyncio.to_thread(gui_control.inspect_screen, allow_ocr_fallback=allow_ocr)
+    if operation == "gui_click":
+        if "x" not in arguments or "y" not in arguments:
+            return {"ok": False, "error": "gui_click requires x and y coordinates."}
+        return await asyncio.to_thread(
+            gui_control.click_xy,
+            arguments["x"],
+            arguments["y"],
+            button=str(arguments.get("button", "left")),
+            double=bool(arguments.get("double", False)),
+        )
+    if operation == "gui_click_element":
+        query = arguments.get("query")
+        if not isinstance(query, str) or not query.strip():
+            return {"ok": False, "error": "gui_click_element requires a non-empty query."}
+        return await asyncio.to_thread(
+            gui_control.click_element,
+            query,
+            button=str(arguments.get("button", "left")),
+            double=bool(arguments.get("double", False)),
+        )
+    if operation == "gui_type":
+        text = arguments.get("text")
+        if not isinstance(text, str) or not text:
+            return {"ok": False, "error": "gui_type requires non-empty text."}
+        return await asyncio.to_thread(gui_control.type_text, text, submit=bool(arguments.get("submit", False)))
+    if operation == "gui_hotkey":
+        keys = arguments.get("keys")
+        if not isinstance(keys, str) or not keys.strip():
+            return {"ok": False, "error": "gui_hotkey requires a key chord."}
+        return await asyncio.to_thread(gui_control.press_hotkey, keys)
+    if operation == "gui_scroll":
+        return await asyncio.to_thread(
+            gui_control.scroll,
+            str(arguments.get("direction", "down")),
+            int(arguments.get("amount", 3)),
+        )
     if operation not in SESSION_TOOLS:
         return {"ok": False, "error": "Unsupported desktop operation."}
     spec = build_default_registry().get(operation)

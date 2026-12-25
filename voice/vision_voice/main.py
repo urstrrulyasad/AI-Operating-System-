@@ -27,16 +27,21 @@ import httpx
 
 from .audio_io import (
     PCMStream,
-    pcm_quality,
+    classify_audio_device,
     get_source_state,
+    highpass_speech_pcm16,
+    list_audio_devices,
+    lower_source_gain_on_overload,
+    pcm_quality,
     pipewire_socket_available,
-    probe_audio,
     prepare_pcm_clip,
+    probe_audio,
     select_best_microphone,
+    select_best_speaker,
 )
 from .keyword_spotter import WakeFilter, SEALED_MODELS
 from .prefs import load_voice_prefs, redact_log_text, save_voice_prefs, write_voice_status
-from .stt import WhisperSTT
+from .stt import discover_stt_backend
 from .tts import PiperTTS
 from .wake import (
     AdaptiveNoiseFloor,
@@ -248,7 +253,7 @@ def main() -> int:
 
     wake_word = str(cfg.get("wake_word", "hey vision"))
     sample_rate = int(cfg.get("sample_rate", 16000))
-    stt = WhisperSTT(cfg.get("stt_model", "/usr/share/vision/voice/ggml-tiny.en.bin"))
+    stt = discover_stt_backend(cfg.get("stt_model", "/usr/share/vision/voice/ggml-tiny.en.bin"))
     tts = PiperTTS(
         cfg.get("tts_voice", "/usr/share/vision/voice/en_GB-alan-medium.onnx"),
         fallback_bin=cfg.get("tts_fallback", "espeak-ng"),
@@ -263,6 +268,8 @@ def main() -> int:
     wake_filter = WakeFilter(sample_rate, sealed_models=SEALED_MODELS if DEFAULT_CONFIG.exists() else None)
     last_hud_event: tuple | None = None
     last_hud_event_time = 0.0
+    last_mic_target: str | None = None
+    last_gain_drop_at = 0.0
 
     diag: dict[str, object] = {
         "state": VoiceState.INITIALIZING.value,
@@ -270,17 +277,23 @@ def main() -> int:
         "pipewire_ok": False,
         "daemon_ok": False,
         "whisper_ok": stt.available(),
+        "stt_engine": getattr(stt, "backend_id", "whisper.cpp"),
+        "kokoro_ok": tts.kokoro.available(),
         "piper_ok": bool(tts.piper_bin and tts.voice_model.is_file()),
         "espeak_ok": bool(tts.fallback_bin),
+        "tts_engine": tts.active_backend() or "unavailable",
         "selected_mic": "",
+        "mic_kind": "default",
         "selected_speaker": "",
         "mic_muted": False,
         "last_rms": 0.0,
+        "noise_floor_rms": 0.0,
+        "acoustic_env": "silent",
         "last_clipped_percent": 0.0,
         "audio_quality": "Not tested",
         "last_stt_outcome": "Waiting for speech",
         "last_stt_ms": None,
-        "wake_mode": "battery_saver",
+        "wake_mode": "compatibility",
         "wake_engine": "Initializing",
         "keyword_rejections": 0,
         "keyword_candidates": 0,
@@ -334,6 +347,8 @@ def main() -> int:
         # Do not record our own TTS into the wake buffer.
         close_stream()
         count = tts.speak(text)
+        if tts.last_engine:
+            diag["tts_engine"] = tts.last_engine
         if not count:
             diag["last_error"] = "Speech playback failed."
         last_spoken_end = time.monotonic()
@@ -361,8 +376,11 @@ def main() -> int:
             # its preceding ambient audio into an authorized command.
             return paused() or (wake_scan and any(p.is_file() for p in _ptt_trigger_paths()))
 
+        diag["noise_floor_rms"] = round(noise_floor.floor, 5)
+        diag["acoustic_env"] = noise_floor.environment
         raw = stream.utterance(seconds, threshold, cancelled=cancelled,
-                               quiet_observer=noise_floor.update if wake_scan else None)
+                               continue_threshold=noise_floor.continue_threshold(threshold) if wake_scan else threshold * 0.85,
+                               ambient_observer=noise_floor.update if wake_scan else None)
         if paused():
             close_stream()
             return b""
@@ -372,7 +390,7 @@ def main() -> int:
         return prepare_pcm_clip(capture_pcm(seconds, target, threshold), sample_rate)
 
     def wake_candidate(raw: bytes, prefs: dict) -> bool:
-        mode = str(prefs.get("wake_mode", "battery_saver"))
+        mode = str(prefs.get("wake_mode", "compatibility"))
         diag["wake_mode"] = mode
         matched = wake_filter.should_transcribe(
             raw, wake_word, bool(prefs.get("allow_short_wake", True)),
@@ -387,17 +405,30 @@ def main() -> int:
             diag["last_stt_ms"] = None
         return matched
 
-    def recognize(wav: Path, raw_pcm: bytes) -> tuple[str, int]:
-        """Do not misinterpret saturated input as a command; retain only safe diagnostics."""
-        quality = pcm_quality(raw_pcm)
+    def recognize(wav: Path, raw_pcm: bytes, *, hotwords: str | None = "Hey Vision") -> tuple[str, int]:
+        """Auto-recover from DC bias & overloaded 100%-gain laptop mics without trapping voice."""
+        nonlocal last_gain_drop_at
+        raw_quality = pcm_quality(raw_pcm)
+        # DC offset alone is already stripped by enhance_speech_pcm16; re-check after high-pass
+        # so a harmless hardware DC bias never locks Vision on MIC OVERLOADED forever.
+        quality = pcm_quality(highpass_speech_pcm16(raw_pcm)) if raw_quality.overloaded else raw_quality
         diag["last_rms"] = round(quality.rms, 5)
         diag["last_clipped_percent"] = round(quality.clipped_fraction * 100, 1)
         diag["audio_quality"] = "Overloaded" if quality.overloaded else "Signal captured"
         try:
             if quality.overloaded:
+                now = time.monotonic()
+                if now - last_gain_drop_at >= 3.0:
+                    target = None if diag["selected_mic"] in {"", "default"} else str(diag["selected_mic"])
+                    changed, new_pct = lower_source_gain_on_overload(target)
+                    last_gain_drop_at = now
+                    if changed and new_pct is not None:
+                        _log(f"mic overloaded — auto-lowered input gain to {new_pct}%")
+                        diag["last_error"] = f"Microphone overloaded — lowered input gain to {new_pct}%. Try saying Hey Vision again."
+                    else:
+                        diag["last_error"] = "Microphone signal overloaded; reduce input gain or change microphone."
                 diag["last_stt_outcome"] = "Skipped: overloaded microphone"
                 diag["last_stt_ms"] = None
-                diag["last_error"] = "Microphone signal overloaded; reduce input gain or change microphone."
                 return "", 0
             diag["last_error"] = ""
             diag["last_stt_outcome"] = "Recognizing speech"
@@ -406,6 +437,10 @@ def main() -> int:
             started = time.monotonic()
             diag["whisper_runs"] += 1
             try:
+                # OpenJarvis hotwords pattern: bias STT toward the wake phrase ONLY after
+                # VAD has confirmed speech, and NEVER on stage-2 follow-up commands.
+                transcript = strip_whisper_noise(stt.transcribe(wav, hotwords=hotwords))
+            except TypeError:
                 transcript = strip_whisper_noise(stt.transcribe(wav))
             except Exception:
                 diag["last_stt_outcome"] = "Speech recognition failed"
@@ -468,9 +503,29 @@ def main() -> int:
                 backoff_sec = min(15.0, backoff_sec * 1.5)
                 continue
 
-            # Discover & validate physical mic (never select a *.monitor loopback source)
-            mic_target = select_best_microphone(str(prefs.get("selected_mic", "")))
+            # Discover & auto-switch physical mic (Bluetooth earbuds > wired/USB headset > built-in; never *.monitor)
+            auto_switch = bool(prefs.get("auto_switch_mic", True))
+            mic_target = select_best_microphone(
+                str(prefs.get("selected_mic", "")),
+                prefer_headset=auto_switch,
+                fallback_on_missing=auto_switch,
+                sync_default=auto_switch,
+            )
+            if mic_target and mic_target != last_mic_target:
+                if last_mic_target is not None:
+                    _log(f"auto-switched microphone: {last_mic_target} -> {mic_target}")
+                    # Fresh device geometry => recalibrate ambient noise floor cleanly.
+                    noise_floor = AdaptiveNoiseFloor(base_threshold=0.0015)
+                    close_stream()
+                last_mic_target = mic_target
+                matched_dev = next((d for d in list_audio_devices("source") if d.name == mic_target), None)
+                diag["mic_kind"] = classify_audio_device(matched_dev) if matched_dev else "external"
+            elif not mic_target:
+                diag["mic_kind"] = "none"
             diag["selected_mic"] = mic_target or "default"
+            best_spk = select_best_speaker(str(prefs.get("selected_speaker", "")), prefer_headset=auto_switch)
+            if best_spk:
+                diag["selected_speaker"] = best_spk
             mic_ok, mic_muted, source_status = get_source_state(mic_target) if mic_target else (False, False, "No physical microphone selected.")
             diag["mic_muted"] = mic_muted
             if not mic_ok:
@@ -535,14 +590,26 @@ def main() -> int:
                     # sleeps on the PCM condition instead of repeatedly opening it.
                     raw_pcm = capture_pcm(6.0, mic_target, eff_threshold, wake_scan=True)
                     if raw_pcm:
-                        quality = pcm_quality(raw_pcm)
+                        raw_quality = pcm_quality(raw_pcm)
+                        # Strip harmless hardware DC offset before declaring overload;
+                        # auto-lower stuck 100%-gain laptop mics with a 3s cooldown.
+                        quality = pcm_quality(highpass_speech_pcm16(raw_pcm)) if raw_quality.overloaded else raw_quality
                         diag["last_rms"] = round(quality.rms, 5)
                         diag["last_clipped_percent"] = round(quality.clipped_fraction * 100, 1)
                         diag["audio_quality"] = "Overloaded" if quality.overloaded else "Signal captured"
                         if quality.overloaded:
+                            now = time.monotonic()
+                            if now - last_gain_drop_at >= 3.0:
+                                target = None if diag["selected_mic"] in {"", "default"} else str(diag["selected_mic"])
+                                changed, new_pct = lower_source_gain_on_overload(target)
+                                last_gain_drop_at = now
+                                if changed and new_pct is not None:
+                                    _log(f"mic overloaded — auto-lowered input gain to {new_pct}%")
+                                    diag["last_error"] = f"Microphone overloaded — lowered input gain to {new_pct}%. Try saying Hey Vision again."
+                                else:
+                                    diag["last_error"] = "Microphone signal overloaded; reduce input gain or change microphone."
                             diag["last_stt_outcome"] = "Skipped: overloaded microphone"
                             diag["last_stt_ms"] = None
-                            diag["last_error"] = "Microphone signal overloaded; reduce input gain or change microphone."
                             set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                             continue
                         if paused(force=True):
@@ -572,7 +639,7 @@ def main() -> int:
                     # previously captured background audio as an authorized command.
                     wav.unlink(missing_ok=True)
                     continue
-                transcript, stt_ms = recognize(wav, raw_pcm)
+                transcript, stt_ms = recognize(wav, raw_pcm, hotwords=None if is_ptt else "Hey Vision")
 
                 if not transcript:
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
@@ -597,9 +664,14 @@ def main() -> int:
                     # No wake acknowledgement or command submission after mute/device change.
                     current_ok, current_muted, _ = get_source_state(mic_target)
                     current_prefs = load_voice_prefs()
+                    current_auto = bool(current_prefs.get("auto_switch_mic", True))
                     if (paused(force=True) or not current_ok or current_muted
                             or not current_prefs.get("wake_enabled", True)
-                            or select_best_microphone(str(current_prefs.get("selected_mic", ""))) != mic_target):
+                            or select_best_microphone(
+                                str(current_prefs.get("selected_mic", "")),
+                                prefer_headset=current_auto,
+                                fallback_on_missing=current_auto,
+                            ) != mic_target):
                         close_stream()
                         set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                         continue
@@ -613,9 +685,14 @@ def main() -> int:
                         follow, follow_pcm = capture(0.7, mic_target, max(0.0005, user_sens * 0.6))
                         current_prefs = load_voice_prefs()
                         current_ok, current_muted, _ = get_source_state(mic_target)
+                        current_auto = bool(current_prefs.get("auto_switch_mic", True))
                         if (not follow and not paused(force=True) and current_ok and not current_muted
                                 and current_prefs.get("wake_enabled", True)
-                                and select_best_microphone(str(current_prefs.get("selected_mic", ""))) == mic_target):
+                                and select_best_microphone(
+                                    str(current_prefs.get("selected_mic", "")),
+                                    prefer_headset=current_auto,
+                                    fallback_on_missing=current_auto,
+                                ) == mic_target):
                             # No immediate command: acknowledge the wake word, then listen.
                             if current_prefs.get("always_speak", True) and tts.available():
                                 set_state(VoiceState.SPEAKING, message="Wake word recognized.")
@@ -625,7 +702,7 @@ def main() -> int:
                         if not follow:
                             set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                             continue
-                        command, stt_ms = recognize(follow, follow_pcm)
+                        command, stt_ms = recognize(follow, follow_pcm, hotwords=None)
                         _log(f"follow-up ({stt_ms}ms)")
                         if not command:
                             set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
@@ -635,8 +712,13 @@ def main() -> int:
                 # Do not execute audio captured before a mute/device switch.
                 current_prefs = load_voice_prefs()
                 current_ok, current_muted, _ = get_source_state(mic_target)
+                current_auto = bool(current_prefs.get("auto_switch_mic", True))
                 if (paused(force=True) or not current_prefs.get("enabled", True) or not current_ok or current_muted
-                        or select_best_microphone(str(current_prefs.get("selected_mic", ""))) != mic_target
+                        or select_best_microphone(
+                            str(current_prefs.get("selected_mic", "")),
+                            prefer_headset=current_auto,
+                            fallback_on_missing=current_auto,
+                        ) != mic_target
                         or (not is_ptt and not current_prefs.get("wake_enabled", True))):
                     close_stream()
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD)

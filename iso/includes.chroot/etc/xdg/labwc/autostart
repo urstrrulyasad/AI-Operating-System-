@@ -37,5 +37,5 @@ sleep 1
 
 # Launch Vision OS AI HUD (GPU auto-detect, no keyring popup, no unsafe sandbox flag)
 if [ -x /usr/local/lib/vision/launch-hud.sh ]; then
-  /usr/local/lib/vision/launch-hud.sh --start-fullscreen &
+  /usr/local/lib/vision/launch-hud.sh &
 fi

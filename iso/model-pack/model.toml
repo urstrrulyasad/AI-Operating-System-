@@ -3,8 +3,8 @@
 # and verified by SHA-256 against /usr/share/vision/manifest.sha256 at boot.
 
 [model]
-id = "vision-default-qwen2.5-1.5b-q4_k_m"
-preset = "qwen2.5-1.5b"
+id = "vision-default-qwen2.5-3b-q4_k_m"
+preset = "qwen2.5-3b"
 file = "/usr/share/vision/model/vision-llm.gguf"
 backend = "llama-server"
 host = "127.0.0.1"

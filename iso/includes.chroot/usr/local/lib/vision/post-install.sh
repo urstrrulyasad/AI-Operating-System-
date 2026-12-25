@@ -52,7 +52,17 @@ rm -f /etc/xdg/autostart/calamares-desktop-icon.desktop \
 
 chmod 0755 /usr/local/lib/vision/auto-driver-setup.sh 2>/dev/null || true
 
-# 4. Ensure dual-boot OS detection works cleanly when installed alongside Windows/Linux
+# 4. Ensure Vision OS Plymouth boot splash & dual-boot OS detection work on installed SSD
+if command -v plymouth-set-default-theme >/dev/null 2>&1 && [ -f /usr/share/plymouth/themes/vision/vision.plymouth ]; then
+  plymouth-set-default-theme -R vision || plymouth-set-default-theme vision || true
+fi
+if [ -f /etc/default/grub ]; then
+  if grep -q '^#\?GRUB_CMDLINE_LINUX_DEFAULT=' /etc/default/grub; then
+    sed -i 's/^#\?GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"/' /etc/default/grub
+  else
+    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' >> /etc/default/grub
+  fi
+fi
 if [ -f /etc/default/grub ] && command -v os-prober >/dev/null 2>&1; then
   if grep -q '^#\?GRUB_DISABLE_OS_PROBER=' /etc/default/grub; then
     sed -i 's/^#\?GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/' /etc/default/grub
@@ -69,6 +79,9 @@ systemctl disable vision-voice >/dev/null 2>&1 || true
 mkdir -p /etc/systemd/user/default.target.wants
 if [ -f /etc/systemd/user/vision-voice.service ]; then
   ln -sf /etc/systemd/user/vision-voice.service /etc/systemd/user/default.target.wants/vision-voice.service
+fi
+if [ -f /etc/systemd/user/ydotoold.service ] && [ -x /usr/bin/ydotoold ]; then
+  ln -sf /etc/systemd/user/ydotoold.service /etc/systemd/user/default.target.wants/ydotoold.service
 fi
 
 # 5. Verify sealed OS pack integrity on target SSD

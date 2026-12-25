@@ -39,7 +39,12 @@
             "clipboard_write",
             "notify_send",
             "integrity_status",
-            "audit_recent"
+            "audit_recent",
+            "gui_inspect",
+            "gui_click_element",
+            "gui_type",
+            "gui_hotkey",
+            "gui_scroll"
           ]
         },
         "arguments": {
