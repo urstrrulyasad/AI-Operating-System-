@@ -42,6 +42,7 @@ from .audio_io import (
 from .keyword_spotter import WakeFilter, SEALED_MODELS
 from .prefs import load_voice_prefs, redact_log_text, save_voice_prefs, write_voice_status
 from .stt import discover_stt_backend
+from .task_commands import parse_interruption
 from .tts import PiperTTS
 from .wake import (
     AdaptiveNoiseFloor,
@@ -265,6 +266,10 @@ def main() -> int:
     last_privacy_check = -10.0
     privacy_paused = True
     privacy_client = httpx.Client(timeout=1.0, trust_env=False)
+    task_client = httpx.Client(timeout=3.0, trust_env=False)
+    active_task: str | None = None
+    replace_next = False
+    replace_until = 0.0
     wake_filter = WakeFilter(sample_rate, sealed_models=SEALED_MODELS if DEFAULT_CONFIG.exists() else None)
     last_hud_event: tuple | None = None
     last_hud_event_time = 0.0
@@ -454,10 +459,14 @@ def main() -> int:
 
     try:
         while not stop_requested:
+            if replace_next and time.monotonic() > replace_until:
+                replace_next = False
             prefs = load_voice_prefs()
             diag["selected_speaker"] = str(prefs.get("selected_speaker", "")) or "default"
 
             if not prefs.get("enabled", True):
+                active_task = None
+                replace_next = False
                 close_stream()
                 if diag["state"] != VoiceState.DISABLED.value:
                     set_state(VoiceState.DISABLED, message="Voice assistant disabled in Settings.")
@@ -465,6 +474,8 @@ def main() -> int:
                 continue
 
             if not desktop_session_active():
+                active_task = None
+                replace_next = False
                 close_stream()
                 if diag["state"] != VoiceState.DISABLED.value:
                     set_state(VoiceState.DISABLED, message="Waiting for an active unlocked desktop session.")
@@ -487,6 +498,8 @@ def main() -> int:
                 continue
 
             if paused(force=True):
+                active_task = None
+                replace_next = False
                 close_stream()
                 if diag["state"] != VoiceState.MICROPHONE_MUTED.value:
                     set_state(VoiceState.MICROPHONE_MUTED, message="Microphone paused by Vision privacy control.")
@@ -540,6 +553,8 @@ def main() -> int:
 
             # Hardware/software mic mute respected strictly
             if mic_muted:
+                active_task = None
+                replace_next = False
                 close_stream()
                 if diag["state"] != VoiceState.MICROPHONE_MUTED.value:
                     _log("microphone muted — pausing wake-word capture")
@@ -549,6 +564,30 @@ def main() -> int:
 
             is_ptt = any(consume_ptt_trigger(p) for p in _ptt_trigger_paths())
             wake_enabled = bool(prefs.get("wake_enabled", True))
+            # Polling never waits for inference or tool execution. Leave the
+            # physical microphone available for a new wake word or PTT.
+            if active_task and not is_ptt:
+                try:
+                    status = task_client.get(f"{daemon_url}/api/voice/tasks/{active_task}")
+                    if status.status_code in (404, 423):
+                        active_task = None
+                        replace_next = False
+                        diag["last_error"] = "Voice task is no longer available."
+                    elif status.is_success and status.json().get("state") == "finished":
+                        data = status.json().get("result", {})
+                        active_task = None
+                        replace_next = False
+                        reply = str(data.get("reply") or "Task result unavailable.")
+                        diag["last_result"] = redact_log_text(reply)[:240]
+                        _log(f"voice task outcome={data.get('task_status', 'unknown')}")
+                        if not paused(force=True) and prefs.get("always_speak", True) and tts.available():
+                            close_stream()
+                            set_state(VoiceState.SPEAKING)
+                            speak(reply)
+                        set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
+                except httpx.HTTPError:
+                    pass  # transient polling failures do not stop wake recognition
+            diag["task_pending"] = active_task is not None
             if not is_ptt and not wake_enabled:
                 close_stream()
                 if diag["state"] != VoiceState.DISABLED.value:
@@ -588,7 +627,7 @@ def main() -> int:
                         set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                     # Keep the microphone stream open. In quiet rooms this scan
                     # sleeps on the PCM condition instead of repeatedly opening it.
-                    raw_pcm = capture_pcm(6.0, mic_target, eff_threshold, wake_scan=True)
+                    raw_pcm = capture_pcm(1.0 if active_task else 6.0, mic_target, eff_threshold, wake_scan=True)
                     if raw_pcm:
                         raw_quality = pcm_quality(raw_pcm)
                         # Strip harmless hardware DC offset before declaring overload;
@@ -723,10 +762,9 @@ def main() -> int:
                     close_stream()
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                     continue
-                if re.fullmatch(r"(?:stop\s+listening|go\s+to\s+sleep|cancel)", command.strip().lower().rstrip(".!?")):
-                    if command.strip().lower().rstrip(".!?") != "cancel":
-                        prefs["wake_enabled"] = False
-                        save_voice_prefs(prefs)
+                if re.fullmatch(r"(?:stop\s+listening|go\s+to\s+sleep)", command.strip().lower().rstrip(".!?")):
+                    prefs["wake_enabled"] = False
+                    save_voice_prefs(prefs)
                     close_stream()
                     set_state(VoiceState.INTERRUPTED)
                     if prefs.get("always_speak", True) and tts.available():
@@ -743,43 +781,38 @@ def main() -> int:
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                     continue
 
-                close_stream()
-                set_state(VoiceState.THINKING, transcript=command)
-                if prefs.get("speak_progress", True) and tts.available():
-                    set_state(VoiceState.SPEAKING, transcript=command)
-                    speak("Got it. Working on that now.")
-                    last_spoken_end = time.monotonic()
-                    set_state(VoiceState.THINKING, transcript=command)
-
                 if paused(force=True):
                     continue
 
-                t1 = time.monotonic()
-                with httpx.Client(timeout=httpx.Timeout(600.0, connect=3.0), trust_env=False) as client:
-                    resp = client.post(f"{daemon_url}/api/ask", json={"text": command, "source": "voice"})
-                    data = resp.json()
-                reply = str(data.get("reply") or data.get("detail") or "").strip()
-                if resp.status_code >= 400 or not data.get("ok"):
-                    reply = reply or "I could not complete that task."
-                agent_info = data.get("agent") or {}
-                agent_name = str(agent_info.get("name", "")).strip()
-                llm_ms = int((time.monotonic() - t1) * 1000)
-                diag["last_result"] = redact_log_text(reply)[:240]
-                _log(f"turn: stt={stt_ms}ms llm={llm_ms}ms agent={agent_name!r} outcome={data.get('task_status', 'unknown')}")
+                stop, new_command = parse_interruption(command)
+                if stop and not new_command:
+                    response = task_client.post(f"{daemon_url}/api/cancel")
+                    response.raise_for_status()
+                    replace_next = True
+                    replace_until = time.monotonic() + 10.0
+                    set_state(VoiceState.INTERRUPTED, message="Stop requested. Ready for a new command.")
+                    _log("task interruption requested")
+                    continue
 
-                if prefs.get("always_speak", True) and tts.available():
-                    spoken = reply or "I could not verify the task result."
-                    if agent_name and agent_name != "Vision Core" and prefs.get("speak_progress", True):
-                        spoken = f"Handled by {agent_name}. {spoken}"
-                    set_state(VoiceState.SPEAKING, transcript=command)
-                    t2 = time.monotonic()
-                    speak(spoken)
-                    last_spoken_end = time.monotonic()
-                    _log(f"tts={int((time.monotonic() - t2) * 1000)}ms")
-
-                close_stream()
+                response = task_client.post(
+                    f"{daemon_url}/api/voice/tasks",
+                    json={"text": new_command, "replace_current": stop or replace_next},
+                )
+                data = response.json()
+                if response.is_success:
+                    active_task = str(data["task_id"])
+                    replace_next = False
+                    set_state(VoiceState.LISTENING_FOR_WAKE_WORD, transcript=command,
+                              message="Task running. Say Hey Vision, stop current task, to interrupt.")
+                    _log(f"task submitted (stt={stt_ms}ms, replacement={stop})")
+                else:
+                    message = str(data.get("detail") or "Task could not be started.")
+                    diag["last_error"] = redact_log_text(message)[:240]
+                    set_state(VoiceState.LISTENING_FOR_WAKE_WORD, message=message)
+                    if prefs.get("always_speak", True) and tts.available():
+                        close_stream()
+                        speak(message)
                 backoff_sec = 2.0
-                set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
 
             except KeyboardInterrupt:
                 break
@@ -793,6 +826,7 @@ def main() -> int:
     finally:
         close_stream()
         privacy_client.close()
+        task_client.close()
         set_state(VoiceState.DISABLED)
         try:
             lock_fh.close()

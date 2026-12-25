@@ -54,7 +54,7 @@ class VoiceConfig:
 
 @dataclass(frozen=True)
 class HudConfig:
-    theme: str = "vision-crimson"
+    theme: str = "jarvis-cyan"
     daemon_host: str = "127.0.0.1"
     daemon_port: int = 8765
 

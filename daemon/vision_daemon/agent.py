@@ -9,6 +9,7 @@ import re
 import time
 import uuid
 from typing import Any, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 
 from jsonschema import Draft202012Validator
 
@@ -16,7 +17,7 @@ from .app_discovery import launch_discovered_app, match_app
 from .app_installer import launch_install_terminal, parse_install_intent, resolve_install_plan
 from .config import VisionConfig
 from .desktop_broker import SESSION_TOOLS
-from .fast_router import route_app_sequence, route_os_intent, summarize_fast_result
+from .fast_router import route_os_sequence, route_os_intent, summarize_fast_result
 from .guardrails import (
     EMPTY_TAINT,
     TaintSet,
@@ -49,6 +50,10 @@ def sanitize_untrusted_tool_output(raw: str, max_chars: int = 3000) -> str:
     return cleaned[:max_chars]
 
 
+class TaskInterrupted(Exception):
+    """Current request was explicitly superseded or stopped."""
+
+
 class VisionAgent:
     def __init__(
         self,
@@ -74,6 +79,8 @@ class VisionAgent:
         self.specialists = SpecialistAgentRegistry()
         self._cancel_event = asyncio.Event()
         self._busy_lock = asyncio.Lock()
+        self._generation = 0
+        self._active_session_id: str | None = None
         self._cached_prompt_mtime: int = -1
         self._cached_prompt_base: str = ""
         self._cached_catalog: str = ""
@@ -92,8 +99,50 @@ class VisionAgent:
             return {"ok": False, "error": "Desktop executor unavailable."}
         return launch_discovered_app(app)
 
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    @property
+    def busy(self) -> bool:
+        return self._busy_lock.locked()
+
     def cancel(self) -> None:
+        self._generation += 1
         self._cancel_event.set()
+        if self._active_session_id is not None:
+            self.safety.cancel_session_approvals(self._active_session_id)
+
+    @asynccontextmanager
+    async def _task_slot(self, session_id: str, generation: int):
+        async with self._busy_lock:
+            if generation != self._generation:
+                yield False
+                return
+            self._cancel_event.clear()
+            self._active_session_id = session_id
+            try:
+                yield True
+            finally:
+                self._active_session_id = None
+
+    async def _interruptible(self, work):
+        """Cancel only operations whose cancellation semantics we control."""
+        task = asyncio.ensure_future(work)
+        stop = asyncio.create_task(self._cancel_event.wait())
+        try:
+            await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
+            if self._cancel_event.is_set():
+                raise TaskInterrupted()
+            return await task
+        finally:
+            stop.cancel()
+            with suppress(asyncio.CancelledError):
+                await stop
+            if not task.done():
+                task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
 
     def _build_system_prompt(self, specialist: SpecialistAgent | None = None) -> str:
         # Cache static sealed prompt & tool catalog (invalidated only if file mtime changes).
@@ -154,6 +203,7 @@ class VisionAgent:
         *,
         session_id: str = "default",
         source: str = "text",
+        request_generation: int | None = None,
     ) -> dict[str, Any]:
         cleaned = user_text.strip()
         if not cleaned:
@@ -166,8 +216,10 @@ class VisionAgent:
             await self.emit({"type": "state", "state": "error", "message": msg})
             return {"ok": False, "reply": msg, "steps": [], "integrity_failed": True}
 
-        async with self._busy_lock:
-            self._cancel_event.clear()
+        issued = self.generation if request_generation is None else request_generation
+        async with self._task_slot(session_id, issued) as admitted:
+            if not admitted:
+                return {"ok": False, "reply": "Task cancelled before execution.", "steps": [], "task_status": "cancelled"}
             self.memory.add_message(session_id, "user", cleaned)
             self.memory.record_audit(
                 "user_request",
@@ -227,7 +279,7 @@ class VisionAgent:
                     await self.emit({"type": "state", "state": "idle"})
                     return {"ok": True, "reply": final_reply, "tokens_per_sec": 0.0, "steps": []}
 
-            fast_plan = route_app_sequence(cleaned, max_steps)
+            fast_plan = route_os_sequence(cleaned, max_steps)
             fast_summaries: list[str] = []
             for step_idx in range(max_steps):
                 if self._cancel_event.is_set():
@@ -269,17 +321,21 @@ class VisionAgent:
                             "package_install",
                             plan.summary,
                         )
+                        if self._cancel_event.is_set():
+                            break
                         pending = self.safety.create_approval("package_install", plan_args, decision, session_id=session_id)
                         await self.emit({"type": "state", "state": "awaiting_approval"})
                         await self.emit({"type": "approval_request", "approval": pending.to_dict()})
                         status = await self.safety.wait_for_approval(pending)
                         await self.emit({"type": "approval_resolved", "approval_id": pending.approval_id, "status": status})
-                        if status != "approved" or not self.safety.consume_for_execution(pending, "package_install", pending.arguments):
+                        if self._cancel_event.is_set() or status != "approved" or not self.safety.consume_for_execution(pending, "package_install", pending.arguments):
                             task_failed = True
                             final_reply = "Installation cancelled — approval timed out." if status == "timeout" else "Installation cancelled as requested."
                             self.memory.record_audit("tool_call", {"app": plan.display_name}, tool_name="package_install", risk_tier=RiskTier.CONFIRM.value, decision=status)
                             break
                         await self.emit({"type": "state", "state": "executing", "tool": "package_install"})
+                        if self._cancel_event.is_set():
+                            break
                         if self.desktop_executor is not None:
                             inst_res = await self.desktop_executor("package_install", plan_args)
                         elif os.environ.get("VISION_SERVICE_MODE") == "1":
@@ -331,17 +387,19 @@ class VisionAgent:
                                 launch_res = {"ok": False, "error": "Application launch blocked by policy."}
                             elif guard == "always_confirm" or decision.tier == RiskTier.CONFIRM:
                                 decision = SafetyDecision(RiskTier.CONFIRM, "Application launch requires confirmation.", "app_launch", found_app.name)
+                                if self._cancel_event.is_set():
+                                    break
                                 pending = self.safety.create_approval("app_launch", discovery_args, decision, session_id=session_id)
                                 await self.emit({"type": "state", "state": "awaiting_approval"})
                                 await self.emit({"type": "approval_request", "approval": pending.to_dict()})
                                 status = await self.safety.wait_for_approval(pending)
                                 await self.emit({"type": "approval_resolved", "approval_id": pending.approval_id, "status": status})
-                                if status != "approved" or not self.safety.consume_for_execution(pending, "app_launch", discovery_args):
+                                if self._cancel_event.is_set() or status != "approved" or not self.safety.consume_for_execution(pending, "app_launch", discovery_args):
                                     launch_res = {"ok": False, "error": "Application launch was not approved."}
                                 else:
-                                    launch_res = await self._launch_discovered(found_app)
+                                    launch_res = ({"ok": False, "error": "Task stopped."} if self._cancel_event.is_set() else await self._launch_discovered(found_app))
                             else:
-                                launch_res = await self._launch_discovered(found_app)
+                                launch_res = ({"ok": False, "error": "Task stopped."} if self._cancel_event.is_set() else await self._launch_discovered(found_app))
                             task_failed = not bool(launch_res.get("ok"))
                             step = {
                                 "step": 1,
@@ -383,7 +441,11 @@ class VisionAgent:
                     msgs = loop_guard.compress_context(msgs)
                     messages = msgs
                     try:
-                        llm_res = await self.llm.complete(msgs)
+                        llm_res = await self._interruptible(self.llm.complete(msgs))
+                    except TaskInterrupted:
+                        task_failed = True
+                        final_reply = "Task stopped."
+                        break
                     except LLMUnavailableError as exc:
                         task_failed = True
                         final_reply = "Vision Core engine is currently offline."
@@ -393,6 +455,8 @@ class VisionAgent:
 
                     last_tps = llm_res.tokens_per_sec
                     env = llm_res.envelope
+                if self._cancel_event.is_set():
+                    break
                 env_type = env.get("type")
 
                 if env_type == "reply":
@@ -529,6 +593,8 @@ class VisionAgent:
                     )
                     continue
 
+                if self._cancel_event.is_set():
+                    break
                 if decision.tier == RiskTier.CONFIRM:
                     pending = self.safety.create_approval(tool_name, tool_args, decision, session_id=session_id)
                     await self.emit({"type": "state", "state": "awaiting_approval"})
@@ -541,7 +607,7 @@ class VisionAgent:
                             "status": status,
                         }
                     )
-                    if status != "approved":
+                    if status != "approved" or self._cancel_event.is_set():
                         step = {
                             "step": step_idx + 1,
                             "tool": tool_name,
@@ -587,6 +653,8 @@ class VisionAgent:
                     tool_args = pending.arguments
 
                 await self.emit({"type": "state", "state": "executing", "tool": tool_name})
+                if self._cancel_event.is_set():
+                    break
                 try:
                     if tool_name in SESSION_TOOLS and self.desktop_executor is not None:
                         result = await self.desktop_executor(tool_name, tool_args)
@@ -597,7 +665,10 @@ class VisionAgent:
                                   for k in ("path", "source", "destination") if k in tool_args)):
                         result = {"ok": False, "error": "Use an absolute path accessible to Vision Core; relative paths would resolve under the service account."}
                     else:
-                        result = await self.registry.execute(tool_name, tool_args, ctx)
+                        work = self.registry.execute(tool_name, tool_args, ctx)
+                        result = await self._interruptible(work) if tool_name == "shell_exec" else await work
+                except TaskInterrupted:
+                    result = {"ok": False, "error": "Command stopped."}
                 except Exception as exc:
                     result = {"ok": False, "error": f"{tool_name} failed: {type(exc).__name__}."}
                 if result.get("desktop_delegate"):
@@ -635,6 +706,9 @@ class VisionAgent:
                         workflow_id=workflow_id,
                     )
                 await self.emit({"type": "tool_event", "event": step})
+
+                if self._cancel_event.is_set():
+                    break
 
                 # Fast-routed OS commands complete in a single validated step (zero extra 2.3s LLM hop).
                 if not result.get("ok"):
@@ -705,6 +779,14 @@ class VisionAgent:
                 task_status = "partial"
                 final_reply = "Task partially completed. " + final_reply
 
+            if self._cancel_event.is_set():
+                task_failed = True
+                task_pending = False
+                completed = any(step.get("status") in {"ok", "pending"} for step in steps)
+                task_status = "cancelled"
+                final_reply = ("Task stopped. Actions already started or completed were not undone."
+                               if completed else "Task stopped.")
+                self.memory.record_audit("task_cancelled", {"workflow_id": workflow_id}, decision="cancelled")
             self.memory.add_message(session_id, "assistant", final_reply)
             reply_event: dict[str, Any] = {
                 "type": "reply",

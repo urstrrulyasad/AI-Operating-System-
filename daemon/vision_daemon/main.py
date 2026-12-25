@@ -15,6 +15,7 @@ import hmac
 import logging
 import os
 import time
+import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -59,6 +60,11 @@ class AskRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=4000)
     session_id: str = Field(default="default", min_length=1, max_length=64)
     source: str = Field(default="text", pattern=r"^(text|voice|cli)$")
+
+
+class VoiceTaskRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=4000)
+    replace_current: bool = False
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -140,6 +146,7 @@ def create_app(
     api_token = os.environ.get("VISION_API_TOKEN", "").strip()
     allowed_origins = _allowed_origins(cfg)
     rate_buckets: deque[float] = deque()
+    voice_tasks: dict[str, asyncio.Task] = {}
 
     memory = VisionMemory(cfg.data_dir / "vision.db")
     safety = SafetyGate(cfg.policy.file, confirm_timeout_seconds=cfg.policy.confirm_timeout_seconds)
@@ -213,6 +220,9 @@ def create_app(
             yield
         finally:
             tel_task.cancel()
+            agent.cancel()
+            if voice_tasks:
+                await asyncio.gather(*voice_tasks.values(), return_exceptions=True)
             await scheduler.stop()
             if broker is not None:
                 await broker.close()
@@ -360,6 +370,54 @@ def create_app(
         code = 423 if res.get("integrity_failed") else 200
         return JSONResponse(status_code=code, content=res)
 
+    @app.post("/api/voice/tasks", status_code=202)
+    async def submit_voice_task(body: VoiceTaskRequest) -> dict[str, Any]:
+        if _integrity_locked():
+            raise HTTPException(423, "Sealed OS pack integrity check failed.")
+        if voice_status["muted"]:
+            raise HTTPException(409, "Voice microphone is muted.")
+        now = time.monotonic()
+        while rate_buckets and now - rate_buckets[0] > 60:
+            rate_buckets.popleft()
+        if len(rate_buckets) >= RATE_LIMIT_PER_MIN:
+            raise HTTPException(429, "Rate limit exceeded.")
+        outstanding = sum(not task.done() for task in voice_tasks.values())
+        if outstanding >= 4:
+            raise HTTPException(409, "Vision is still stopping previous work.")
+        if (agent.busy or outstanding) and not body.replace_current:
+            raise HTTPException(409, "A task is running. Say stop current task and then your new command.")
+        if body.replace_current:
+            agent.cancel()
+        rate_buckets.append(now)
+        for old in list(voice_tasks):
+            if len(voice_tasks) < 32:
+                break
+            if voice_tasks[old].done():
+                del voice_tasks[old]
+        task_id = uuid.uuid4().hex
+        voice_tasks[task_id] = asyncio.create_task(
+            agent.handle_prompt(body.text, source="voice", request_generation=agent.generation),
+            name=f"vision-voice-{task_id}",
+        )
+        return {"task_id": task_id, "state": "accepted"}
+
+    @app.get("/api/voice/tasks/{task_id}")
+    async def get_voice_task(task_id: str) -> dict[str, Any]:
+        if _integrity_locked():
+            raise HTTPException(423, "Sealed OS pack integrity check failed.")
+        if voice_status["muted"]:
+            raise HTTPException(409, "Voice microphone is muted.")
+        task = voice_tasks.get(task_id)
+        if task is None:
+            raise HTTPException(404, "Voice task no longer available.")
+        if not task.done():
+            return {"state": "running"}
+        try:
+            result = task.result()
+        except (Exception, asyncio.CancelledError):
+            result = {"ok": False, "reply": "Task ended unexpectedly.", "task_status": "failed"}
+        return {"state": "finished", "result": result}
+
     @app.post("/api/cancel")
     async def api_cancel() -> dict[str, Any]:
         agent.cancel()
@@ -493,6 +551,7 @@ def create_app(
                             str(data["text"])[:4000],
                             session_id=session_id,
                             source=str(data.get("source", "text")),
+                            request_generation=agent.generation,
                         )
                     )
                 elif mtype == "approval":

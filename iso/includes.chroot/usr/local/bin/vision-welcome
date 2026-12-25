@@ -156,11 +156,6 @@ def main() -> int:
     tagline.get_style_context().add_class("tagline")
     header.pack_start(tagline, False, False, 0)
 
-    badge = Gtk.Label(label="Built by Ansar Shaikh")
-    badge.get_style_context().add_class("badge")
-    badge.set_halign(Gtk.Align.CENTER)
-    header.pack_start(badge, False, False, 2)
-
     outer.pack_start(header, False, False, 0)
 
     cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16, homogeneous=True)

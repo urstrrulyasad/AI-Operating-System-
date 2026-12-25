@@ -105,7 +105,7 @@ export const SystemStatusDrawer: React.FC<Props> = ({
         </div>
 
         <div className="mt-auto border-t border-white/10 pt-3 text-[11px] font-mono text-slate-400">
-          Vision OS v0.1 · Built by <span className="text-rose-400 font-semibold">Ansar Shaikh</span>
+          Vision OS v0.1 · About &amp; Security in Settings
         </div>
       </div>
     </div>
