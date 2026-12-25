@@ -33,7 +33,7 @@ export function useVisionWS() {
     {
       id: 'boot',
       role: 'system',
-      text: 'Vision OS online. Sealed local model pack verified and ready.',
+      text: 'Connecting to Vision Core.',
       ts: Date.now(),
     },
   ]);
@@ -122,8 +122,7 @@ export function useVisionWS() {
               break;
             case 'user_message':
               setLiveSteps([]);
-              setMessages((prev) => [
-                ...prev,
+              setMessages((prev) => [...prev.slice(-99),
                 {
                   id: `u-${Date.now()}-${Math.random()}`,
                   role: 'user',
@@ -137,9 +136,8 @@ export function useVisionWS() {
               setLiveSteps((prev) => [...prev, msg.event as ToolStep]);
               break;
             case 'reply':
-              setTokensPerSec(Number(msg.tokens_per_sec || 0));
-              setMessages((prev) => [
-                ...prev,
+              if (Number(msg.tokens_per_sec) > 0) setTokensPerSec(Number(msg.tokens_per_sec));
+              setMessages((prev) => [...prev.slice(-99),
                 {
                   id: `a-${Date.now()}-${Math.random()}`,
                   role: 'assistant',
@@ -159,8 +157,7 @@ export function useVisionWS() {
               setApprovals((prev) => prev.filter((a) => a.approval_id !== msg.approval_id));
               break;
             case 'reminder':
-              setMessages((prev) => [
-                ...prev,
+              setMessages((prev) => [...prev.slice(-99),
                 {
                   id: `rem-${Date.now()}`,
                   role: 'system',
@@ -172,8 +169,7 @@ export function useVisionWS() {
               break;
             case 'integrity_alert':
               setIntegrity(msg.report);
-              setMessages((prev) => [
-                ...prev,
+              setMessages((prev) => [...prev.slice(-99),
                 {
                   id: `int-${Date.now()}`,
                   role: 'system',
@@ -183,8 +179,7 @@ export function useVisionWS() {
               ]);
               break;
             case 'error':
-              setMessages((prev) => [
-                ...prev,
+              setMessages((prev) => [...prev.slice(-99),
                 { id: `err-${Date.now()}`, role: 'system', text: msg.message, ts: Date.now() },
               ]);
               break;

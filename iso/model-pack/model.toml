@@ -13,6 +13,7 @@ chat_template = "chatml"
 context_size = 4096
 kv_cache_type = "q8_0"
 threads_reserve = 2
+inference_profile = "auto"
 gpu_layers = 0
 temperature = 0.2
 max_tokens = 384
@@ -38,7 +39,7 @@ daemon_port = 8765
 [policy]
 file = "/usr/share/vision/policy.toml"
 confirm_timeout_seconds = 60
-max_agent_steps = 8
+max_agent_steps = 16
 
 [integrity]
 manifest_file = "/usr/share/vision/manifest.sha256"

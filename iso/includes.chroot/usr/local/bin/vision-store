@@ -20,17 +20,17 @@ APT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.\-]{1,63}$")
 FLATPAK_ID_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_\-]+){2,}$")
 
 CSS = b"""
-window { background-color: #0b0c12; color: #f4f4f5; font-family: "Inter", sans-serif; }
+window { background-color: #06111e; color: #f4f4f5; font-family: "Inter", sans-serif; }
 headerbar {
     background-image: none;
-    background-color: #10121c;
+    background-color: #0b1d2c;
     color: #f4f4f5;
     border-bottom: 1px solid rgba(255, 255, 255, 0.12);
 }
 headerbar button.titlebutton { color: #f4f4f5; border-radius: 999px; }
 headerbar button.titlebutton.close:hover { background-color: #e11d48; color: #ffffff; }
 .title { font-size: 22px; font-weight: 800; color: #ffffff; }
-.muted { font-size: 12px; color: #a1a1aa; }
+.muted { font-size: 12px; color: #8eacbf; }
 entry {
     background-color: #141622;
     color: #ffffff;
@@ -40,16 +40,16 @@ entry {
 }
 button.primary {
     background-image: none;
-    background-color: #e11d48;
+    background-color: #176780;
     color: #ffffff;
-    border: 1px solid #fb7185;
+    border: 1px solid #63e6ec;
     border-radius: 10px;
     padding: 7px 14px;
     font-weight: 700;
 }
 button.secondary {
     background-image: none;
-    background-color: #1f2233;
+    background-color: #142b3e;
     color: #f4f4f5;
     border: 1px solid rgba(255, 255, 255, 0.16);
     border-radius: 10px;

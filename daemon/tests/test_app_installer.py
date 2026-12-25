@@ -69,7 +69,12 @@ async def test_agent_install_requires_approval_and_blocks_voice(tmp_path: Path):
             assert safety.resolve_approval(aid, True, source="hud") is not None
 
     agent = VisionAgent(cfg, _DummyLLM(), reg, safety, mem, integ, emit)
-    assert "## Live System State" in agent._build_system_prompt()
+    # Keep prompt prefixes cacheable; current metrics must be obtained through tools.
+    prompt = agent._build_system_prompt()
+    assert "## Available Tools" in prompt
+    assert "system_stats" in prompt
+    assert "## Live System State" not in prompt
+    assert agent._build_system_prompt() == prompt
 
     with patch("vision_daemon.agent.launch_install_terminal") as mock_launch:
         mock_launch.return_value = {

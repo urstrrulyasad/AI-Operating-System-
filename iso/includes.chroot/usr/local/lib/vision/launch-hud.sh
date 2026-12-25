@@ -1,5 +1,5 @@
 #!/bin/sh
-# Launch Vision OS floating Jarvis Task Status HUD (no full Assistant Hub covering the home screen)
+# Launch the full Vision command deck, retaining the optional compact widget.
 for _ in $(seq 1 60); do
   if curl -fsS http://127.0.0.1:8765/api/verify >/dev/null 2>&1; then
     break
@@ -24,13 +24,17 @@ else
   GPU_FLAG="--disable-gpu"
 fi
 
-HUD_URL="http://127.0.0.1:8765"
-WIN_SIZE="420,300"
-EXTRA_ARGS=""
+HUD_URL="http://127.0.0.1:8765/?full=1"
+WIN_SIZE="1280,760"
+EXTRA_ARGS="--start-maximized"
 for arg in "$@"; do
-  if [ "${arg}" = "--full" ] || [ "${arg}" = "--start-fullscreen" ]; then
+  if [ "${arg}" = "--compact" ]; then
+    HUD_URL="http://127.0.0.1:8765/?compact=1"
+    WIN_SIZE="450,330"
+    EXTRA_ARGS=""
+  elif [ "${arg}" = "--full" ] || [ "${arg}" = "--start-fullscreen" ]; then
     HUD_URL="http://127.0.0.1:8765/?full=1"
-    WIN_SIZE="1040,640"
+    WIN_SIZE="1280,760"
     if [ "${arg}" = "--start-fullscreen" ]; then
       EXTRA_ARGS="${EXTRA_ARGS} --start-fullscreen"
     fi

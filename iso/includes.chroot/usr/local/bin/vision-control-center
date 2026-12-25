@@ -32,23 +32,23 @@ DEFAULT_WALLPAPER = Path("/usr/share/vision-desktop/wallpaper.png")
 WAYFIRE_CFG = Path.home() / ".config" / "wayfire.ini"
 
 CSS = b"""
-window { background-color: #0b0c12; color: #f4f4f5; font-family: "Inter", sans-serif; }
+window { background-color: #06111e; color: #f4f4f5; font-family: "Inter", sans-serif; }
 headerbar {
     background-image: none;
-    background-color: #10121c;
+    background-color: #0b1d2c;
     color: #f4f4f5;
     border-bottom: 1px solid rgba(255, 255, 255, 0.12);
 }
 headerbar button.titlebutton { color: #f4f4f5; border-radius: 999px; }
 headerbar button.titlebutton.close:hover { background-color: #e11d48; color: #ffffff; }
 stacksidebar list {
-    background-color: #0e1018;
+    background-color: #0a1928;
     border-right: 1px solid rgba(255, 255, 255, 0.08);
     padding: 6px 0;
 }
 stacksidebar row {
     padding: 9px 14px;
-    color: #d4d4d8;
+    color: #c8dde8;
     font-size: 13px;
     font-weight: 500;
 }
@@ -59,19 +59,19 @@ stacksidebar row:selected {
     font-weight: 700;
 }
 .page-title { font-size: 20px; font-weight: 800; color: #ffffff; }
-.sub { font-size: 12px; color: #a1a1aa; }
+.sub { font-size: 12px; color: #8eacbf; }
 .card {
-    background-color: #131520;
+    background-color: #102638;
     border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 14px;
     padding: 14px;
 }
 .card-title { font-size: 14px; font-weight: 700; color: #ffffff; }
-.card-detail { font-size: 12px; color: #a1a1aa; }
+.card-detail { font-size: 12px; color: #8eacbf; }
 .mono { font-family: "JetBrains Mono", monospace; font-size: 12px; color: #e4e4e7; }
 button.action {
     background-image: none;
-    background-color: #1e2130;
+    background-color: #142b3e;
     color: #f4f4f5;
     border: 1px solid rgba(255, 255, 255, 0.16);
     border-radius: 10px;
@@ -79,7 +79,7 @@ button.action {
     font-size: 12px;
     font-weight: 600;
 }
-button.action:hover { background-color: #2c3147; border-color: #63e6ec; }
+button.action:hover { background-color: #1d3a50; border-color: #63e6ec; }
 button.accent {
     background-image: none;
     background-color: #166f87;

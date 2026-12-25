@@ -8,7 +8,7 @@ set -euo pipefail
 
 CONFIG_FILE="${VISION_CONFIG_PATH:-/usr/share/vision/model.toml}"
 
-read -r MODEL_FILE HOST PORT CTX KV_TYPE RESERVE GPU_LAYERS <<EOF
+read -r MODEL_FILE HOST PORT CTX KV_TYPE RESERVE GPU_LAYERS PROFILE <<EOF
 $(python3 - "${CONFIG_FILE}" <<'PY'
 import sys, tomllib
 with open(sys.argv[1], "rb") as fh:
@@ -21,6 +21,7 @@ print(
     m.get("kv_cache_type", "q8_0"),
     max(2, m.get("threads_reserve", 2)),
     m.get("gpu_layers", 0),
+    m.get("inference_profile", "auto"),
 )
 PY
 )
@@ -31,11 +32,18 @@ if [[ ! -f "${MODEL_FILE}" ]]; then
   exit 1
 fi
 
-TOTAL_CORES="$(nproc 2>/dev/null || echo 4)"
-THREADS=$(( TOTAL_CORES - RESERVE ))
-if (( THREADS < 1 )); then THREADS=1; fi
-# Cap inference at three workers to leave capacity for voice and desktop.
-if (( THREADS > 3 )); then THREADS=3; fi
+# Auto profile uses physical topology and AC status at launch. Reserve capacity
+# for speech/desktop; do not infer GPU availability or rewrite sealed metadata.
+PROFILE_HELPER="$(dirname "$0")/choose_cpu_profile.py"
+read -r MODE THREADS BATCH_THREADS <<EOF
+$(python3 "${PROFILE_HELPER}" "${PROFILE}" "${RESERVE}")
+EOF
+BATCH=256
+UBATCH=128
+if [[ "${MODE}" == "performance" ]]; then
+  BATCH=512
+  UBATCH=256
+fi
 
 # CPU ISA feature check (prevent unexpected SIGILL on older SSE4.2-only CPUs)
 if [[ -r /proc/cpuinfo ]] && ! grep -q '\bavx2\b' /proc/cpuinfo; then
@@ -49,7 +57,7 @@ else
   LLAMA_BIN=/usr/local/bin/llama-server
 fi
 
-echo "[vision-llm] Starting ${LLAMA_BIN} (model=${MODEL_FILE}, ctx=${CTX}, kv=${KV_TYPE}, threads=${THREADS})"
+echo "[vision-llm] Starting ${LLAMA_BIN} (model=${MODEL_FILE}, ctx=${CTX}, kv=${KV_TYPE}, threads=${THREADS}, batch_threads=${BATCH_THREADS}, mode=${MODE})"
 exec "${LLAMA_BIN}" \
   --model "${MODEL_FILE}" \
   --host "${HOST}" \
@@ -58,9 +66,9 @@ exec "${LLAMA_BIN}" \
   --cache-type-k "${KV_TYPE}" \
   --cache-type-v "${KV_TYPE}" \
   --threads "${THREADS}" \
-  --threads-batch "${THREADS}" \
-  --batch-size 256 \
-  --ubatch-size 128 \
+  --threads-batch "${BATCH_THREADS}" \
+  --batch-size "${BATCH}" \
+  --ubatch-size "${UBATCH}" \
   --n-gpu-layers "${GPU_LAYERS}" \
   --jinja \
   --no-webui \
