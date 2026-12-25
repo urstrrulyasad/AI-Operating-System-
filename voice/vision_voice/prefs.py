@@ -22,6 +22,7 @@ DEFAULT_PREFS: dict[str, Any] = {
     "selected_mic": "",
     "selected_speaker": "",
     "mic_sensitivity": 0.0015,
+    "wake_mode": "battery_saver",  # "battery_saver" | "compatibility"
     "wake_sensitivity": "normal",  # "high" | "normal" | "strict"
 }
 
@@ -99,6 +100,8 @@ def load_voice_prefs(prefs_path: Path | None = None) -> dict[str, Any]:
             prefs["mic_sensitivity"] = max(0.0005, min(0.05, sens))
         except (TypeError, ValueError):
             prefs["mic_sensitivity"] = 0.0015
+        mode = str(raw.get("wake_mode", "battery_saver")).strip().lower()
+        prefs["wake_mode"] = mode if mode in {"battery_saver", "compatibility"} else "battery_saver"
         wsens = str(raw.get("wake_sensitivity", "normal")).strip().lower()
         prefs["wake_sensitivity"] = wsens if wsens in {"high", "normal", "strict"} else "normal"
     except Exception:

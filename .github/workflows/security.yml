@@ -39,7 +39,7 @@ jobs:
         if: always()
         run: |
           (cd daemon && uv sync && uvx pip-audit --path .venv/lib/python*/site-packages)
-          (cd voice && uv sync && uvx pip-audit --path .venv/lib/python*/site-packages)
+          (cd voice && uv sync --python 3.13 --extra wake && uvx pip-audit --path .venv/lib/python*/site-packages)
       - name: Run ShellCheck
         if: always()
         run: |

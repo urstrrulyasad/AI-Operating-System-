@@ -60,7 +60,7 @@ jobs:
       - name: Run mandatory regression suite before ISO build
         run: |
           (cd daemon && uv sync --extra dev && uv run pytest -q)
-          (cd voice && uv sync --extra dev && uv run pytest -q)
+          (cd voice && uv sync --python 3.13 --extra dev --extra wake && uv run --python 3.13 --extra dev --extra wake pytest -q)
           PYTHONPATH=. daemon/.venv/bin/python -m pytest llm/tests -q
 
       - name: Build HUD production bundle
