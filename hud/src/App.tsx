@@ -17,6 +17,21 @@ export const App: React.FC = () => {
     () => typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true,
   );
   const [a11yMode, setA11yMode] = useState(false);
+  const [modeError, setModeError] = useState('');
+  const [switchingMode, setSwitchingMode] = useState(false);
+  async function openDesktop() {
+    if (switchingMode) return;
+    setSwitchingMode(true);
+    setModeError('');
+    try {
+      const res = await fetch('/api/desktop/normal-mode', {method:'POST'});
+      if (!res.ok) throw new Error('Desktop switch unavailable');
+    } catch {
+      setModeError('Use Desktop in the native bar, or Super+N, to switch modes.');
+    } finally {
+      setSwitchingMode(false);
+    }
+  }
 
   return (
     <div
@@ -26,6 +41,10 @@ export const App: React.FC = () => {
       className="h-screen w-screen overflow-hidden"
     >
       <JarvisStatusHome
+        onOpenDesktop={openDesktop}
+        modeSwitching={switchingMode}
+        modeError={modeError}
+        taskOutcome={vision.taskOutcome}
         messages={vision.messages}
         tokensPerSec={vision.tokensPerSec}
         llmOnline={vision.llmOnline}

@@ -43,6 +43,7 @@ export function useVisionWS() {
   const [auditValid, setAuditValid] = useState(true);
   const [theme, setTheme] = useState<HudTheme>('jarvis-cyan');
   const [liveSteps, setLiveSteps] = useState<ToolStep[]>([]);
+  const [taskOutcome, setTaskOutcome] = useState('idle');
 
   const refreshSidePanels = useCallback(async () => {
     try {
@@ -100,6 +101,18 @@ export function useVisionWS() {
               if (msg.hud_theme === 'jarvis-cyan' || msg.hud_theme === 'vision-crimson') {
                 setTheme(msg.hud_theme);
               }
+              if (msg.task_progress && typeof msg.task_progress === 'object') {
+                const p = msg.task_progress;
+                setAgentState(p.state || 'idle');
+                setActiveTool(p.tool || null);
+                setTaskOutcome(p.outcome || 'idle');
+                setLiveSteps(Array.isArray(p.steps) ? p.steps : []);
+                if (Number(p.tokens_per_sec) > 0) setTokensPerSec(Number(p.tokens_per_sec));
+                setMessages([
+                  ...(p.request ? [{id:'restored-request',role:'user' as const,text:String(p.request),ts:Number(p.started_at||0)*1000}] : []),
+                  ...(p.reply ? [{id:'restored-reply',role:'assistant' as const,text:String(p.reply),ts:Number(p.finished_at||0)*1000}] : []),
+                ]);
+              }
               if (Array.isArray(msg.pending_approvals)) {
                 setApprovals(msg.pending_approvals);
               }
@@ -122,6 +135,7 @@ export function useVisionWS() {
               break;
             case 'user_message':
               setLiveSteps([]);
+              setTaskOutcome('running');
               setMessages((prev) => [...prev.slice(-99),
                 {
                   id: `u-${Date.now()}-${Math.random()}`,
@@ -133,9 +147,10 @@ export function useVisionWS() {
               ]);
               break;
             case 'tool_event':
-              setLiveSteps((prev) => [...prev, msg.event as ToolStep]);
+              setLiveSteps((prev) => [...prev.slice(-23), msg.event as ToolStep]);
               break;
             case 'reply':
+              setTaskOutcome(String(msg.task_status || 'answered'));
               if (Number(msg.tokens_per_sec) > 0) setTokensPerSec(Number(msg.tokens_per_sec));
               setMessages((prev) => [...prev.slice(-99),
                 {
@@ -147,7 +162,7 @@ export function useVisionWS() {
                   ts: Date.now(),
                 },
               ]);
-              setLiveSteps([]);
+              // Retain the completed steps until the next request.
               refreshSidePanels();
               break;
             case 'approval_request':
@@ -261,6 +276,7 @@ export function useVisionWS() {
     stats,
     messages,
     liveSteps,
+    taskOutcome,
     approvals,
     reminders,
     audit,

@@ -92,6 +92,7 @@ jobs:
             bash -n "$f"
             ! grep -q $'\r' "$f"
           done
+          sh -n iso/includes.chroot/usr/local/bin/vision-mode
           bash -n iso/includes.chroot/etc/xdg/labwc/autostart
 
       - name: Validate ISO reconstruction round-trip test

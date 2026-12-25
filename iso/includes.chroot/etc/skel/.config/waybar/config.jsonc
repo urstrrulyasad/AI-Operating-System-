@@ -3,7 +3,7 @@
     "name": "topbar",
     "layer": "top",
     "position": "top",
-    "height": 30,
+    "height": 34,
     "margin-top": 0,
     "margin-left": 0,
     "margin-right": 0,
@@ -12,18 +12,16 @@
       "custom/logo",
       "custom/osname",
       "custom/apps",
-      "custom/terminal",
-      "custom/files",
-      "custom/browser",
-      "custom/settings"
+      "custom/visionsearch",
+      "custom/normalmode",
+      "custom/visionhud"
     ],
     "modules-center": [
       "clock"
     ],
     "modules-right": [
       "custom/installer",
-      "custom/visionsearch",
-      "custom/visionhud",
+      "custom/taskstatus",
       "custom/mic",
       "backlight",
       "memory",
@@ -85,9 +83,9 @@
       "on-click": "sh -c 'pkill -x fuzzel || exec fuzzel'"
     },
     "custom/visionhud": {
-      "format": "AI",
-      "tooltip-format": "Open Vision Core Overlay (Super+V)",
-      "on-click": "/usr/local/lib/vision/launch-hud.sh"
+      "format": "Vision AI",
+      "tooltip-format": "AI mode · task command center (Super+V)",
+      "on-click": "/usr/local/bin/vision-mode ai"
     },
     "custom/mic": {
       "exec": "sh -c 'out=$(wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null) || { echo \"NO MIC\"; exit 0; }; case \"$out\" in Volume:*MUTED*) echo \"MIC OFF\" ;; Volume:*) echo \"MIC ON\" ;; *) echo \"NO MIC\" ;; esac'",
@@ -150,14 +148,26 @@
       "format": "⏻",
       "tooltip-format": "Lock (Super+L) / Power Menu",
       "on-click": "sh -c 'pkill -x fuzzel || true; choice=$(printf \"Lock Screen\\nLog Out\\nReboot\\nShut Down\" | fuzzel --dmenu -p \"Vision OS: \"); case \"$choice\" in \"Lock Screen\") swaylock -f -c 09090d;; \"Log Out\") wayland-logout;; \"Reboot\") systemctl reboot;; \"Shut Down\") systemctl poweroff;; esac'"
+    },
+    "custom/normalmode": {
+      "format": "Desktop",
+      "tooltip-format": "Normal mode · manual desktop (Super+N)",
+      "on-click": "/usr/local/bin/vision-mode normal"
+    },
+    "custom/taskstatus": {
+      "exec": "/usr/local/bin/vision-mode task-status",
+      "interval": 3,
+      "format": "{}",
+      "tooltip-format": "Background AI status · click to view progress",
+      "on-click": "/usr/local/bin/vision-mode ai"
     }
   },
   {
     "name": "dock",
     "layer": "top",
     "position": "bottom",
-    "margin-bottom": 8,
-    "spacing": 4,
+    "margin-bottom": 12,
+    "spacing": 5,
     "exclusive": false,
     "modules-center": [
       "custom/dock-allapps",
@@ -165,57 +175,63 @@
       "custom/dock-terminal",
       "custom/dock-files",
       "custom/dock-browser",
+      "custom/dock-normal",
       "custom/dock-ai",
       "custom/dock-store",
       "custom/dock-settings",
       "wlr/taskbar"
     ],
     "custom/dock-allapps": {
-      "format": "All Apps",
+      "format": "▦ Apps",
       "tooltip-format": "All Applications (Super+A)",
       "on-click": "xfce4-appfinder"
     },
     "custom/dock-search": {
-      "format": "Search",
+      "format": "⌕ Search",
       "tooltip-format": "Vision Search (Super / Super+Space)",
       "on-click": "sh -c 'pkill -x fuzzel || exec fuzzel'"
     },
     "custom/dock-terminal": {
-      "format": "Terminal",
+      "format": "›_ Terminal",
       "tooltip-format": "Terminal — install apps with sudo apt (Ctrl+Alt+T)",
       "on-click": "foot"
     },
     "custom/dock-files": {
-      "format": "Files",
+      "format": "▰ Files",
       "tooltip-format": "Files (Super+E)",
       "on-click": "thunar"
     },
     "custom/dock-browser": {
-      "format": "Browser",
+      "format": "◉ Browser",
       "tooltip-format": "Chromium Browser (Super+B)",
       "on-click": "chromium"
     },
     "custom/dock-ai": {
-      "format": "Vision AI",
-      "tooltip-format": "Vision AI HUD (Super+V)",
-      "on-click": "/usr/local/lib/vision/launch-hud.sh"
+      "format": "◈ Vision AI",
+      "tooltip-format": "AI mode (Super+V)",
+      "on-click": "/usr/local/bin/vision-mode ai"
     },
     "custom/dock-store": {
-      "format": "Store",
+      "format": "⬡ Store",
       "tooltip-format": "Vision Store (APT & Flathub)",
       "on-click": "/usr/local/bin/vision-store"
     },
     "custom/dock-settings": {
-      "format": "Settings",
+      "format": "⚙ Settings",
       "tooltip-format": "Vision Control Center",
       "on-click": "/usr/local/bin/vision-control-center"
     },
     "wlr/taskbar": {
       "format": "{icon}",
-      "icon-size": 20,
+      "icon-size": 24,
       "tooltip-format": "{title}",
       "on-click": "activate",
       "on-click-middle": "close"
+    },
+    "custom/dock-normal": {
+      "format": "▣ Desktop",
+      "tooltip-format": "Normal mode (Super+N)",
+      "on-click": "/usr/local/bin/vision-mode normal"
     }
   }
 ]
