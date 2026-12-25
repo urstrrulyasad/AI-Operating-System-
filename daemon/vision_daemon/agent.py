@@ -192,6 +192,9 @@ class VisionAgent:
         source: str = "text",
         request_generation: int | None = None,
     ) -> dict[str, Any]:
+        async def emit(event: dict[str, Any]) -> None:
+            await self.emit({**event, "session_id": session_id})
+
         cleaned = user_text.strip()
         if not cleaned:
             return {"ok": False, "reply": "Empty request.", "steps": []}
@@ -199,8 +202,8 @@ class VisionAgent:
         # Fail closed if the sealed OS pack failed SHA-256 verification.
         if not self.integrity.verified and self.integrity.enforced:
             msg = "Sealed OS pack integrity check failed. AI execution is locked until verified."
-            await self.emit({"type": "integrity_alert", "report": self.integrity.to_dict()})
-            await self.emit({"type": "state", "state": "error", "message": msg})
+            await emit({"type": "integrity_alert", "report": self.integrity.to_dict()})
+            await emit({"type": "state", "state": "error", "message": msg})
             return {"ok": False, "reply": msg, "steps": [], "integrity_failed": True}
 
         issued = self.generation if request_generation is None else request_generation
@@ -213,11 +216,11 @@ class VisionAgent:
                 {"source": source, "text": cleaned},
                 decision="accepted",
             )
-            await self.emit({"type": "user_message", "source": source, "text": cleaned, "session_id": session_id})
-            await self.emit({"type": "state", "state": "thinking"})
+            await emit({"type": "user_message", "source": source, "text": cleaned, "session_id": session_id})
+            await emit({"type": "state", "state": "thinking"})
 
             specialist = self.specialists.select_specialist(cleaned)
-            await self.emit({"type": "agent_selected", "agent": specialist.to_dict()})
+            await emit({"type": "agent_selected", "agent": specialist.to_dict()})
 
             # Lazily populate LLM messages only if a step actually invokes the local LLM
             # (fast-path OS tasks avoid disk I/O, history fetch, and collect_system_stats).
@@ -262,8 +265,8 @@ class VisionAgent:
                 if fb is not None:
                     final_reply = str(fb["reply"])
                     self.memory.add_message(session_id, "assistant", final_reply)
-                    await self.emit({"type": "reply", "session_id": session_id, "text": final_reply, "tokens_per_sec": 0.0, "steps": []})
-                    await self.emit({"type": "state", "state": "idle"})
+                    await emit({"type": "reply", "session_id": session_id, "text": final_reply, "tokens_per_sec": 0.0, "steps": []})
+                    await emit({"type": "state", "state": "idle"})
                     return {"ok": True, "reply": final_reply, "tokens_per_sec": 0.0, "steps": []}
 
             fast_plan = route_os_sequence(cleaned, max_steps)
@@ -315,16 +318,16 @@ class VisionAgent:
                         if self._cancel_event.is_set():
                             break
                         pending = self.safety.create_approval("package_install", plan_args, decision, session_id=session_id)
-                        await self.emit({"type": "state", "state": "awaiting_approval"})
-                        await self.emit({"type": "approval_request", "approval": pending.to_dict()})
+                        await emit({"type": "state", "state": "awaiting_approval"})
+                        await emit({"type": "approval_request", "approval": pending.to_dict()})
                         status = await self.safety.wait_for_approval(pending)
-                        await self.emit({"type": "approval_resolved", "approval_id": pending.approval_id, "status": status})
+                        await emit({"type": "approval_resolved", "approval_id": pending.approval_id, "status": status})
                         if self._cancel_event.is_set() or status != "approved" or not self.safety.consume_for_execution(pending, "package_install", pending.arguments):
                             task_failed = True
                             final_reply = "Installation cancelled — approval timed out." if status == "timeout" else "Installation cancelled as requested."
                             self.memory.record_audit("tool_call", {"app": plan.display_name}, tool_name="package_install", risk_tier=RiskTier.CONFIRM.value, decision=status)
                             break
-                        await self.emit({"type": "state", "state": "executing", "tool": "package_install"})
+                        await emit({"type": "state", "state": "executing", "tool": "package_install"})
                         if self._cancel_event.is_set():
                             break
                         if self.desktop_executor is not None:
@@ -348,7 +351,7 @@ class VisionAgent:
                         }
                         steps.append(step)
                         self.memory.record_audit("tool_call", {"app": plan.display_name, "ok": bool(inst_res.get("ok"))}, tool_name="package_install", risk_tier=RiskTier.CONFIRM.value, decision="executed")
-                        await self.emit({"type": "tool_event", "event": step})
+                        await emit({"type": "tool_event", "event": step})
                         final_reply = str(inst_res.get("summary") or inst_res.get("error") or "Done.")
                         break
 
@@ -369,7 +372,7 @@ class VisionAgent:
                     if app_match and not re.search(r"[;&|`$<>\\]|sudo|pkexec|\b(?:and|then)\b", cleaned, re.I):
                         found_app = match_app(app_match.group(1))
                         if found_app is not None:
-                            await self.emit({"type": "state", "state": "executing", "tool": "app_launch"})
+                            await emit({"type": "state", "state": "executing", "tool": "app_launch"})
                             # Dynamic discovery must not bypass user guards or the sealed policy.
                             guard = self.learning.get_user_guard("app_launch") if self.learning else None
                             discovery_args = {"desktop_id": found_app.desktop_id}
@@ -381,10 +384,10 @@ class VisionAgent:
                                 if self._cancel_event.is_set():
                                     break
                                 pending = self.safety.create_approval("app_launch", discovery_args, decision, session_id=session_id)
-                                await self.emit({"type": "state", "state": "awaiting_approval"})
-                                await self.emit({"type": "approval_request", "approval": pending.to_dict()})
+                                await emit({"type": "state", "state": "awaiting_approval"})
+                                await emit({"type": "approval_request", "approval": pending.to_dict()})
                                 status = await self.safety.wait_for_approval(pending)
-                                await self.emit({"type": "approval_resolved", "approval_id": pending.approval_id, "status": status})
+                                await emit({"type": "approval_resolved", "approval_id": pending.approval_id, "status": status})
                                 if self._cancel_event.is_set() or status != "approved" or not self.safety.consume_for_execution(pending, "app_launch", discovery_args):
                                     launch_res = {"ok": False, "error": "Application launch was not approved."}
                                 else:
@@ -420,7 +423,7 @@ class VisionAgent:
                                     used_llm=False,
                                     workflow_id=workflow_id,
                                 )
-                            await self.emit({"type": "tool_event", "event": step})
+                            await emit({"type": "tool_event", "event": step})
                             final_reply = f"Opened {found_app.name}." if launch_res.get("ok") else str(launch_res.get("error", "Unable to launch application."))
                             break
                 if fast_env is not None:
@@ -441,7 +444,7 @@ class VisionAgent:
                         task_failed = True
                         final_reply = "Vision Core engine is currently offline."
                         self.memory.record_audit("llm_error", {"error": str(exc)}, decision="failed")
-                        await self.emit({"type": "error", "message": final_reply})
+                        await emit({"type": "error", "message": final_reply})
                         break
 
                     last_tps = llm_res.tokens_per_sec
@@ -484,7 +487,7 @@ class VisionAgent:
                         risk_tier=RiskTier.BLOCKED.value,
                         decision="invalid_rejected",
                     )
-                    await self.emit({"type": "tool_event", "event": step})
+                    await emit({"type": "tool_event", "event": step})
                     if fast_plan:
                         task_failed = True
                         final_reply = str(step["result"]["error"])
@@ -536,7 +539,7 @@ class VisionAgent:
                             risk_tier=RiskTier.BLOCKED.value,
                             decision="taint_blocked",
                         )
-                        await self.emit({"type": "tool_event", "event": step})
+                        await emit({"type": "tool_event", "event": step})
                         task_failed = True
                         final_reply = taint_violation
                         break
@@ -569,7 +572,7 @@ class VisionAgent:
                         risk_tier=decision.tier.value,
                         decision="blocked",
                     )
-                    await self.emit({"type": "tool_event", "event": step})
+                    await emit({"type": "tool_event", "event": step})
                     if fast_plan:
                         task_failed = True
                         final_reply = str(step["result"]["error"])
@@ -588,10 +591,10 @@ class VisionAgent:
                     break
                 if decision.tier == RiskTier.CONFIRM:
                     pending = self.safety.create_approval(tool_name, tool_args, decision, session_id=session_id)
-                    await self.emit({"type": "state", "state": "awaiting_approval"})
-                    await self.emit({"type": "approval_request", "approval": pending.to_dict()})
+                    await emit({"type": "state", "state": "awaiting_approval"})
+                    await emit({"type": "approval_request", "approval": pending.to_dict()})
                     status = await self.safety.wait_for_approval(pending)
-                    await self.emit(
+                    await emit(
                         {
                             "type": "approval_resolved",
                             "approval_id": pending.approval_id,
@@ -617,7 +620,7 @@ class VisionAgent:
                             risk_tier=decision.tier.value,
                             decision=status,
                         )
-                        await self.emit({"type": "tool_event", "event": step})
+                        await emit({"type": "tool_event", "event": step})
                         task_failed = True
                         final_reply = (
                             "Action cancelled — approval timed out."
@@ -643,7 +646,7 @@ class VisionAgent:
                         break
                     tool_args = pending.arguments
 
-                await self.emit({"type": "state", "state": "executing", "tool": tool_name})
+                await emit({"type": "state", "state": "executing", "tool": tool_name})
                 if self._cancel_event.is_set():
                     break
                 try:
@@ -698,7 +701,7 @@ class VisionAgent:
                         used_llm=used_llm_step,
                         workflow_id=workflow_id,
                     )
-                await self.emit({"type": "tool_event", "event": step})
+                await emit({"type": "tool_event", "event": step})
 
                 if self._cancel_event.is_set():
                     break
@@ -719,7 +722,7 @@ class VisionAgent:
                     final_reply = ' '.join(fast_summaries)
                     break
 
-                await self.emit({"type": "state", "state": "thinking"})
+                await emit({"type": "state", "state": "thinking"})
 
                 raw_out = json.dumps(result)
                 # Track taint from raw output BEFORE redaction so secrets/PII cannot flow into risky sinks.
@@ -790,8 +793,8 @@ class VisionAgent:
                 "task_status": task_status,
                 "agent": specialist.to_dict(),
             }
-            await self.emit(reply_event)
-            await self.emit({"type": "state", "state": "idle"})
+            await emit(reply_event)
+            await emit({"type": "state", "state": "idle"})
             result_payload: dict[str, Any] = {
                 "ok": not task_failed and not task_pending,
                 "reply": final_reply,

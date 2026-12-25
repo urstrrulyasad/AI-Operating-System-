@@ -34,7 +34,14 @@ class ToolSpec:
         args = []
         for k, v in props.items():
             mark = "*" if k in required else ""
-            args.append(f"{k}{mark}:{v.get('type', 'any')}")
+            kind = v.get("type", "any")
+            # Exact schema-level enumerations and numerical bounds, derived
+            # from the registry (not a stale, separately maintained 33-tool list).
+            if "enum" in v:
+                kind += "[" + "|".join(str(x) for x in v["enum"]) + "]"
+            elif "minimum" in v or "maximum" in v:
+                kind += f"[{v.get('minimum', '')}..{v.get('maximum', '')}]"
+            args.append(f"{k}{mark}:{kind}")
         return f"- {self.name}({', '.join(args)}): {self.description}"
 
 

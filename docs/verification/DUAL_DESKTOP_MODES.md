@@ -25,15 +25,18 @@ AI mode's Workspace tab has a live preview. Click **Select window / screen**
 and explicitly choose a surface in Chromium's OS picker. The selected live
 video stays in the local HUD, no audio capture, storage, upload, recording or
 LLM screenshot processing. Capture requests at most 3 frames/sec and stops
-on task completion/cancellation, mode switch, hidden page, system stop-share,
-or after 60 seconds idle. **Screen sharing is off by default.**
+on task cancellation, mode switch, hidden page, system stop-share,
+10 seconds after normal task completion, or after 60 seconds idle. A fast
+completion does not invalidate an open consent picker. **Screen sharing is off by default.**
 
 The xdg-desktop-portal backend depends on installed hardware/compositor.
 Wayfire/wlr may expose entire monitors only, not individual windows. In that
 case Vision cannot capture invisible/occluded windows automatically. Instead,
 use real native windows directly: tile the HUD left with Super+Left and the
-working app right with Super+Right, or switch to Desktop mode to inspect the
-actual app. No synthetic screenshot is substituted. Do not share sensitive
+working app right with Super+Right, then select the monitor to preview only
+its right half, or switch to Desktop mode to inspect the actual app. Vision
+rejects monitor-wide preview while maximized; correct left/right placement is
+the user’s responsibility because Wayland may hide absolute window position. No synthetic screenshot is substituted. Do not share sensitive
 windows/monitors. Manual mode does not force the mic on; existing microphone
 privacy settings remain independent.
 

@@ -42,7 +42,7 @@ from .audio_io import (
 from .keyword_spotter import WakeFilter, SEALED_MODELS
 from .prefs import load_voice_prefs, redact_log_text, save_voice_prefs, write_voice_status
 from .stt import discover_stt_backend
-from .task_commands import parse_interruption
+from .task_commands import parse_interruption, submission_result, finished_task_result, cancel_acknowledged
 from .tts import PiperTTS
 from .wake import (
     AdaptiveNoiseFloor,
@@ -573,14 +573,14 @@ def main() -> int:
                         active_task = None
                         replace_next = False
                         diag["last_error"] = "Voice task is no longer available."
-                    elif status.is_success and status.json().get("state") == "finished":
-                        data = status.json().get("result", {})
+                    elif (data := finished_task_result(status)) is not None:
                         active_task = None
                         replace_next = False
                         reply = str(data.get("reply") or "Task result unavailable.")
                         diag["last_result"] = redact_log_text(reply)[:240]
                         _log(f"voice task outcome={data.get('task_status', 'unknown')}")
-                        if not paused(force=True) and prefs.get("always_speak", True) and tts.available():
+                        if (data.get("task_status") != "cancelled" and not paused(force=True)
+                                and prefs.get("always_speak", True) and tts.available()):
                             close_stream()
                             set_state(VoiceState.SPEAKING)
                             speak(reply)
@@ -786,32 +786,53 @@ def main() -> int:
 
                 stop, new_command = parse_interruption(command)
                 if stop and not new_command:
-                    response = task_client.post(f"{daemon_url}/api/cancel")
-                    response.raise_for_status()
+                    try:
+                        response = task_client.post(f"{daemon_url}/api/cancel")
+                        if not cancel_acknowledged(response):
+                            raise ValueError("Unconfirmed cancellation")
+                    except (httpx.HTTPError, ValueError):
+                        diag["last_error"] = "Vision could not confirm the stop request."
+                        set_state(VoiceState.LISTENING_FOR_WAKE_WORD, message=str(diag["last_error"]))
+                        continue
+                    # Discard the old result immediately; it must not speak over
+                    # the replacement command or reset its short replacement window.
+                    active_task = None
+                    diag["task_pending"] = False
+                    tts.interrupt()
                     replace_next = True
                     replace_until = time.monotonic() + 10.0
                     set_state(VoiceState.INTERRUPTED, message="Stop requested. Ready for a new command.")
                     _log("task interruption requested")
                     continue
 
-                response = task_client.post(
-                    f"{daemon_url}/api/voice/tasks",
-                    json={"text": new_command, "replace_current": stop or replace_next},
-                )
-                data = response.json()
-                if response.is_success:
-                    active_task = str(data["task_id"])
+                replacement = stop or replace_next
+                try:
+                    response = task_client.post(
+                        f"{daemon_url}/api/voice/tasks",
+                        json={"text": new_command, "replace_current": replacement},
+                    )
+                    task_id, message = submission_result(response)
+                except httpx.HTTPError:
+                    task_id = None
+                    message = "Vision could not confirm the submitted task. Check task activity before retrying."
+                if task_id:
+                    active_task = task_id
+                    diag["task_pending"] = True
                     replace_next = False
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD, transcript=command,
                               message="Task running. Say Hey Vision, stop current task, to interrupt.")
                     _log(f"task submitted (stt={stt_ms}ms, replacement={stop})")
                 else:
-                    message = str(data.get("detail") or "Task could not be started.")
+                    # An indeterminate acknowledgement may mean the replacement
+                    # was accepted. Never poll/speak an abandoned predecessor.
+                    if replacement and "could not confirm" in message:
+                        active_task = None
+                        diag["task_pending"] = False
+                        replace_next = False
                     diag["last_error"] = redact_log_text(message)[:240]
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD, message=message)
-                    if prefs.get("always_speak", True) and tts.available():
-                        close_stream()
-                        speak(message)
+                    # Avoid speaking server/proxy error content over a new wake command.
+                    _log("voice task submission not acknowledged")
                 backoff_sec = 2.0
 
             except KeyboardInterrupt:

@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import os
+from pathlib import Path
 import statistics
 import time
 import urllib.request
@@ -24,7 +26,41 @@ def request(path: str, body=None, timeout=90):
         return json.load(response)
 
 
-def measure(runs: int, tokens: int, wait: int):
+def read_kib_fields(path: Path, *keys: str) -> dict:
+    values = {key: None for key in keys}
+    try:
+        for line in path.read_text().splitlines():
+            key, sep, value = line.partition(":")
+            if sep and key in values:
+                tokens = value.strip().split()
+                if len(tokens) >= 2 and tokens[1] == "kB":
+                    values[key] = round(int(tokens[0]) / 1024, 1)
+    except (OSError, ValueError):
+        pass
+    return values
+
+
+def hardware_info(proc: Path = Path("/proc")) -> dict:
+    processor = platform.processor()
+    if not processor:
+        try:
+            for line in (proc / "cpuinfo").read_text().splitlines():
+                key, sep, value = line.partition(":")
+                if sep and key.strip() in ("model name", "Hardware"):
+                    processor = value.strip()
+                    break
+        except OSError:
+            pass
+    try:
+        threads = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        threads = os.cpu_count()
+    mem = read_kib_fields(proc / "meminfo", "MemTotal", "MemAvailable")
+    return {"processor": processor or None, "logical_threads_available": threads,
+            "host_memory_total_mib": mem["MemTotal"], "host_memory_available_mib": mem["MemAvailable"]}
+
+
+def measure(runs: int, tokens: int, wait: int, server_pid: int | None = None):
     deadline = time.monotonic() + wait
     while True:
         try:
@@ -60,7 +96,9 @@ def measure(runs: int, tokens: int, wait: int):
                          "prompt_tokens_cached": timing.get("cache_n"),
                          "prompt_tokens_per_second": timing.get("prompt_per_second")})
     median = statistics.median(row["decode_tokens_per_second"] for row in rows)
-    return {"model": model, "platform": platform.platform(), "processor": platform.processor(),
+    memory = read_kib_fields(Path("/proc") / str(server_pid) / "status", "VmRSS", "VmHWM") if server_pid else {"VmRSS": None, "VmHWM": None}
+    return {"model": model, "platform": platform.platform(), **hardware_info(),
+            "server_rss_mib": memory["VmRSS"], "server_peak_rss_mib": memory["VmHWM"],
             "scope": "Current hardware and loaded model; warm non-streaming requests",
             "warmup_discarded": True, "runs": rows, "median_decode_tokens_per_second": round(median, 2),
             "target_30_tps_met": median >= 30, "target_100_tps_met": median >= 100}
@@ -71,10 +109,11 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--tokens", type=int, default=96)
     parser.add_argument("--wait", type=int, default=20)
+    parser.add_argument("--server-pid", type=int, help="Optional llama-server PID for measured RSS/peak RSS")
     args = parser.parse_args()
     try:
         print(json.dumps(measure(max(1, min(args.runs, 8)), max(32, min(args.tokens, 256)),
-                                 max(1, min(args.wait, 180))), indent=2))
+                                 max(1, min(args.wait, 180)), args.server_pid), indent=2))
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         parser.exit(1, f"{exc}\n")
 

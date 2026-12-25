@@ -30,3 +30,14 @@ def test_benchmark_uses_reported_decode_timings(monkeypatch):
     assert result["median_decode_tokens_per_second"] == 32.5
     assert result["target_30_tps_met"] and not result["target_100_tps_met"]
     assert len(result["runs"]) == 3
+
+
+def test_hardware_info_proc_fallback(tmp_path, monkeypatch):
+    b = load("benchmark_runtime")
+    monkeypatch.setattr(b.platform, "processor", lambda: "")
+    (tmp_path / "cpuinfo").write_text("model name : Reference CPU\n")
+    (tmp_path / "meminfo").write_text("MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n")
+    hw = b.hardware_info(tmp_path)
+    assert hw["processor"] == "Reference CPU"
+    assert hw["host_memory_total_mib"] == 8192
+    assert hw["host_memory_available_mib"] == 4096

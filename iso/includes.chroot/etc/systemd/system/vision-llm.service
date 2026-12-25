@@ -12,6 +12,10 @@ Group=vision
 ExecStart=/usr/local/lib/vision/run_llama_server.sh
 Restart=on-failure
 RestartSec=3
+# Soft pressure protects desktop/voice headroom before the existing emergency cap.
+# This is not an allocation; validate actual RSS on the selected model/hardware.
+MemoryAccounting=yes
+MemoryHigh=3400M
 MemoryMax=4200M
 CPUQuota=600%
 CPUWeight=35

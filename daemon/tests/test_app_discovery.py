@@ -92,3 +92,18 @@ def test_vision_store_and_control_center_syntax_and_validators() -> None:
     assert "shell=True" not in store_src
     assert apt_re.fullmatch("libreoffice-writer") and not apt_re.fullmatch("vlc; rm -rf /")
     assert fp_re.fullmatch("org.mozilla.firefox") and not fp_re.fullmatch("org.evil;sh")
+
+
+def test_contact_is_optional_local_configuration(tmp_path, monkeypatch):
+    import runpy
+    import json
+    path = Path(__file__).resolve().parents[2] / "iso/includes.chroot/usr/local/bin/vision-control-center"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    contact = runpy.run_path(str(path))["developer_contact_text"]
+    assert contact() == ""
+    cfg = tmp_path / "vision-desktop" / "developer-contact.json"
+    cfg.parent.mkdir()
+    cfg.write_text(json.dumps({"email": "maintainer@example.invalid"}))
+    assert contact() == "Email: maintainer@example.invalid\n"
+    cfg.write_text("malformed")
+    assert contact() == ""

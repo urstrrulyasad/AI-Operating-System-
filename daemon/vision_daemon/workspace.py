@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .tools.files import MAX_READ_BYTES, MAX_WRITE_BYTES, _file_read
+from .tools.files import MAX_READ_BYTES, MAX_WRITE_BYTES, read_path_text
 
 WORKSPACE_TOOLS = frozenset({"file_list", "file_search", "file_read", "file_write"})
 _SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".kdbx", ".keystore"}
@@ -151,7 +151,7 @@ def execute_workspace(operation: str, arguments: dict[str, Any], *, home: Path |
                     if len(data) > _MAX_DOCUMENT:
                         raise ValueError("Document exceeds extraction limit.")
                     target.write_bytes(data)
-                    result = _file_read({"path": str(target)}, None)
+                    result = read_path_text(target)
                     if result.get("ok"):
                         result["path"] = path
                     return result

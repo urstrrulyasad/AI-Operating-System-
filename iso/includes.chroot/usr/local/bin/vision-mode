@@ -5,8 +5,20 @@ set -eu
 umask 077
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/vision-desktop"
 mode_file="$config_dir/mode"
+# Match a dedicated ID separately, then act on that exact ID. This also
+# works with wlrctl variants that interpret multiple selectors differently.
+hud_id() {
+    for candidate in vision-hud chrome-127.0.0.1__-Default; do
+        if wlrctl toplevel find "app_id:$candidate" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
 hud() {
-    wlrctl toplevel "$1" app_id:vision-hud app_id:chrome-127.0.0.1__-Default
+    target=$(hud_id) || return 1
+    wlrctl toplevel "$1" "app_id:$target"
 }
 preferred() {
     if [ -f "$mode_file" ]; then
@@ -26,7 +38,7 @@ case "${1:-status}" in
     startup) exec "$0" "$(preferred)" ;;
     ai)
         remember ai
-        if hud find >/dev/null 2>&1; then
+        if hud_id >/dev/null 2>&1; then
             hud focus
         else
             exec /usr/local/lib/vision/launch-hud.sh
@@ -34,20 +46,10 @@ case "${1:-status}" in
         ;;
     normal)
         # If the HUD is not running, the native desktop is already available.
-        if hud find >/dev/null 2>&1; then hud minimize; fi
+        if hud_id >/dev/null 2>&1; then hud minimize; fi
         remember normal
         ;;
     status) preferred ;;
-    task-status)
-        # No request text, arguments, results or window contents on the bar.
-        state=$(curl -fsS --max-time 1 http://127.0.0.1:8765/api/task-progress 2>/dev/null | jq -r '.state // "offline"' 2>/dev/null || true)
-        case "$state" in
-            thinking|executing) echo 'AI working' ;;
-            awaiting_approval) echo 'AI approval' ;;
-            speaking) echo 'AI responding' ;;
-            idle) echo 'AI idle' ;;
-            *) echo 'AI offline' ;;
-        esac
-        ;;
+    task-status) exec /usr/local/bin/vision-task-status --once ;;
     *) echo "Usage: vision-mode ai|normal|startup|status|task-status" >&2; exit 2 ;;
 esac

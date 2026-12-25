@@ -1,9 +1,49 @@
+# Preserve POSIX source bytes in Windows checkouts used for ISO builds.
 * text=auto
 *.sh text eol=lf
+*.py text eol=lf
 *.service text eol=lf
-autostart text eol=lf
+*.socket text eol=lf
+*.timer text eol=lf
+*.target text eol=lf
+*.mount text eol=lf
+*.ini text eol=lf
+*.conf text eol=lf
+*.config text eol=lf
+*.desktop text eol=lf
+*.plymouth text eol=lf
+*.script text eol=lf
 *.xml text eol=lf
 *.toml text eol=lf
 *.gbnf text eol=lf
+*.json text eol=lf
+*.jsonc text eol=lf
+*.jsonl text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.css text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.md text eol=lf
 *.list.chroot text eol=lf
+*.hook.chroot text eol=lf
+*.hook.binary text eol=lf
+autostart text eol=lf
+# Extensionless shell/Python and Linux config files; do not force binary assets to text.
+iso/includes.chroot/usr/local/bin/* text eol=lf
+iso/includes.chroot/usr/local/lib/vision/* text eol=lf
+iso/includes.chroot/etc/skel/.config/mako/config text eol=lf
+iso/includes.chroot/etc/issue text eol=lf
+iso/includes.chroot/etc/motd text eol=lf
+iso/includes.chroot/etc/os-release text eol=lf
+*.png -text
+*.jpg -text
+*.jpeg -text
+*.webp -text
+*.ico -text
+*.gguf -text
+*.bin -text
+*.onnx -text
+*.wav -text
+*.iso -text
 *.ps1 text eol=crlf
