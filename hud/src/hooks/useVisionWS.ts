@@ -17,7 +17,7 @@ export function useVisionWS() {
   const [connected, setConnected] = useState(false);
   const [agentState, setAgentState] = useState<AgentState>('idle');
   const [activeTool, setActiveTool] = useState<string | null>(null);
-  const [modelId, setModelId] = useState('vision-default-qwen2.5-1.5b-q4_k_m');
+  const [modelId, setModelId] = useState('Vision Core Engine');
   const [llmOnline, setLlmOnline] = useState(false);
   const [tokensPerSec, setTokensPerSec] = useState(0);
   const [integrity, setIntegrity] = useState<IntegrityReport | null>(null);
@@ -53,7 +53,7 @@ export function useVisionWS() {
       ]);
       if (statusRes.ok) {
         const s = await statusRes.json();
-        setModelId(s.model.id);
+        setModelId('Vision Core Engine');
         setLlmOnline(Boolean(s.model.online));
         setIntegrity(s.integrity);
         setVoice(s.voice);
@@ -94,7 +94,7 @@ export function useVisionWS() {
           const msg = JSON.parse(ev.data);
           switch (msg.type) {
             case 'hello':
-              setModelId(msg.model_id);
+              setModelId('Vision Core Engine');
               setIntegrity(msg.integrity);
               setVoice(msg.voice);
               if (msg.hud_theme === 'jarvis-cyan' || msg.hud_theme === 'vision-crimson') {

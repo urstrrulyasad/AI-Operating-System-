@@ -1,0 +1,947 @@
+#!/usr/bin/env python3
+"""Vision Control Center — full Ubuntu-style native GTK3 Settings panel for Vision OS.
+
+Organizes system settings into a clean left-sidebar layout using existing Linux
+services (NetworkManager, BlueZ, PipeWire/wpctl, brightnessctl, wdisplays,
+UPower, power-profiles-daemon, systemd-timedated, Wayfire, Orca, Vision Store,
+Vision Learning Center, and sealed integrity verification) with zero extra daemons.
+
+Supports `--page <id>` (e.g. network, bluetooth, sound, display, appearance,
+power, input, datetime, users, apps, accessibility, about).
+"""
+
+from __future__ import annotations
+
+import getpass
+import grp
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+WALLPAPER_STATE = Path.home() / ".config" / "vision-wallpaper.path"
+VOICE_PREFS_PATH = Path.home() / ".config" / "vision-voice.json"
+DEFAULT_WALLPAPER = Path("/usr/share/vision-desktop/wallpaper.png")
+WAYFIRE_CFG = Path.home() / ".config" / "wayfire.ini"
+
+CSS = b"""
+window { background-color: #0b0c12; color: #f4f4f5; font-family: "Inter", sans-serif; }
+headerbar {
+    background-image: none;
+    background-color: #10121c;
+    color: #f4f4f5;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+headerbar button.titlebutton { color: #f4f4f5; border-radius: 999px; }
+headerbar button.titlebutton.close:hover { background-color: #e11d48; color: #ffffff; }
+stacksidebar list {
+    background-color: #0e1018;
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 6px 0;
+}
+stacksidebar row {
+    padding: 9px 14px;
+    color: #d4d4d8;
+    font-size: 13px;
+    font-weight: 500;
+}
+stacksidebar row:selected {
+    background-color: rgba(225, 29, 72, 0.24);
+    color: #ffffff;
+    border-left: 3px solid #f43f5e;
+    font-weight: 700;
+}
+.page-title { font-size: 20px; font-weight: 800; color: #ffffff; }
+.sub { font-size: 12px; color: #a1a1aa; }
+.card {
+    background-color: #131520;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 14px;
+    padding: 14px;
+}
+.card-title { font-size: 14px; font-weight: 700; color: #ffffff; }
+.card-detail { font-size: 12px; color: #a1a1aa; }
+.mono { font-family: "JetBrains Mono", monospace; font-size: 12px; color: #e4e4e7; }
+button.action {
+    background-image: none;
+    background-color: #1e2130;
+    color: #f4f4f5;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 10px;
+    padding: 7px 14px;
+    font-size: 12px;
+    font-weight: 600;
+}
+button.action:hover { background-color: #2c3147; border-color: #f43f5e; }
+button.accent {
+    background-image: none;
+    background-color: #e11d48;
+    color: #ffffff;
+    border: 1px solid #fb7185;
+    border-radius: 10px;
+    padding: 7px 14px;
+    font-size: 12px;
+    font-weight: 700;
+}
+"""
+
+
+def run_out(cmd: list[str], timeout: int = 4) -> str:
+    if not shutil.which(cmd[0]):
+        return "Unavailable"
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return (p.stdout or p.stderr).strip() or "OK"
+    except Exception:
+        return "Unavailable"
+
+
+def launch(cmd: list[str]) -> None:
+    if shutil.which(cmd[0]):
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def get_mic_status() -> tuple[bool, str]:
+    """Query default PipeWire audio input cleanly without leaking WirePlumber errors."""
+    if not shutil.which("wpctl"):
+        return False, "Audio service unavailable"
+    try:
+        p = subprocess.run(
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+    except Exception:
+        return False, "Audio service unavailable"
+
+    out = (p.stdout or "").strip()
+    err = (p.stderr or "").strip()
+    combined = f"{out} {err}".lower()
+    if p.returncode != 0 or not out or "translate id error" in combined or "not a valid id" in combined or "'-1'" in combined:
+        return False, "No microphone detected (audio driver/device unavailable)"
+    if "MUTED" in out.upper():
+        return True, "Muted"
+    if out.startswith("Volume:"):
+        try:
+            return True, f"Active ({round(float(out.split()[1]) * 100)}%)"
+        except (IndexError, ValueError):
+            pass
+    return True, out
+
+
+def get_output_volume() -> tuple[bool, int, bool]:
+    """Return (available, percent 0-100, muted) for default audio sink."""
+    if not shutil.which("wpctl"):
+        return False, 50, False
+    try:
+        p = subprocess.run(
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+        out = (p.stdout or "").strip()
+        if p.returncode != 0 or not out.startswith("Volume:"):
+            return False, 50, False
+        muted = "MUTED" in out.upper()
+        pct = max(0, min(100, round(float(out.split()[1]) * 100)))
+        return True, pct, muted
+    except Exception:
+        return False, 50, False
+
+
+def get_brightness() -> tuple[bool, int]:
+    """Return (available, percent 1-100) via brightnessctl."""
+    if not shutil.which("brightnessctl"):
+        return False, 100
+    bl_dir = Path("/sys/class/backlight")
+    if not bl_dir.is_dir() or not any(bl_dir.iterdir()):
+        return False, 100
+    try:
+        cur = int(subprocess.check_output(["brightnessctl", "get"], text=True, timeout=3).strip())
+        mx = int(subprocess.check_output(["brightnessctl", "max"], text=True, timeout=3).strip())
+        if mx > 0:
+            return True, max(5, min(100, round((cur / mx) * 100)))
+    except Exception:
+        pass
+    return False, 100
+
+
+def verify_sealed_pack() -> tuple[str, str]:
+    """Run vision-verify truthfully; never report VERIFIED solely from file existence."""
+    verifier = Path("/opt/vision/venv/bin/vision-verify")
+    if not verifier.is_file():
+        return "UNAVAILABLE", "Verifier not installed"
+    try:
+        p = subprocess.run([str(verifier)], capture_output=True, text=True, timeout=15, check=False)
+        msg = (p.stdout or p.stderr).strip() or f"exit {p.returncode}"
+        if p.returncode == 0:
+            return "VERIFIED", msg
+        return "FAILED (TAMPERED)", msg
+    except Exception as exc:
+        return "UNAVAILABLE", f"Verification error: {exc}"
+
+
+def read_wayfire_input_bool(key: str, default: bool = True) -> bool:
+    if not WAYFIRE_CFG.is_file():
+        return default
+    in_input = False
+    for line in WAYFIRE_CFG.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            in_input = s == "[input]"
+        elif in_input and s.startswith(f"{key} ="):
+            return s.split("=", 1)[1].strip().lower() == "true"
+    return default
+
+
+def set_wayfire_input_bool(key: str, value: bool) -> bool:
+    if not WAYFIRE_CFG.is_file():
+        return False
+    val_str = "true" if value else "false"
+    lines = WAYFIRE_CFG.read_text(encoding="utf-8", errors="ignore").splitlines()
+    out: list[str] = []
+    in_input = False
+    updated = False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("["):
+            if in_input and not updated:
+                out.append(f"{key} = {val_str}")
+                updated = True
+            in_input = s == "[input]"
+            out.append(line)
+        elif in_input and s.startswith(f"{key} ="):
+            out.append(f"{key} = {val_str}")
+            updated = True
+        else:
+            out.append(line)
+    if in_input and not updated:
+        out.append(f"{key} = {val_str}")
+    WAYFIRE_CFG.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return True
+
+
+DEFAULT_VOICE_PREFS: dict[str, object] = {
+    "enabled": True,
+    "wake_enabled": True,
+    "allow_short_wake": True,
+    "gender": "male",
+    "always_speak": True,
+    "speak_progress": True,
+    "selected_mic": "",
+    "selected_speaker": "",
+    "mic_sensitivity": 0.0015,
+    "wake_sensitivity": "normal",
+}
+
+
+def load_voice_prefs() -> dict[str, object]:
+    prefs = dict(DEFAULT_VOICE_PREFS)
+    if not VOICE_PREFS_PATH.is_file():
+        return prefs
+    try:
+        raw = json.loads(VOICE_PREFS_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            prefs["enabled"] = bool(raw.get("enabled", True))
+            prefs["wake_enabled"] = bool(raw.get("wake_enabled", True))
+            prefs["allow_short_wake"] = bool(raw.get("allow_short_wake", True))
+            prefs["gender"] = "female" if str(raw.get("gender", "male")).lower() == "female" else "male"
+            prefs["always_speak"] = bool(raw.get("always_speak", True))
+            prefs["speak_progress"] = bool(raw.get("speak_progress", True))
+            prefs["selected_mic"] = str(raw.get("selected_mic", ""))
+            prefs["selected_speaker"] = str(raw.get("selected_speaker", ""))
+            try:
+                prefs["mic_sensitivity"] = max(0.0005, min(0.05, float(raw.get("mic_sensitivity", 0.0015))))
+            except (TypeError, ValueError):
+                pass
+            ws = str(raw.get("wake_sensitivity", "normal")).lower()
+            prefs["wake_sensitivity"] = ws if ws in {"high", "normal", "strict"} else "normal"
+    except Exception:
+        pass
+    return prefs
+
+
+def save_voice_prefs(prefs: dict[str, object]) -> None:
+    merged = dict(DEFAULT_VOICE_PREFS)
+    merged.update(prefs)
+    VOICE_PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = VOICE_PREFS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(VOICE_PREFS_PATH)
+
+
+def read_voice_runtime_status() -> dict[str, object]:
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
+    uid = os.getuid() if hasattr(os, "getuid") else "user"
+    candidates = []
+    if xdg_rt:
+        candidates.append(Path(xdg_rt) / "vision-voice-status.json")
+    candidates.append(Path(f"/tmp/vision-voice-status-{uid}.json"))
+    for p in candidates:
+        if p.is_file():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return {"state": "UNKNOWN", "readiness": "amber"}
+
+
+def list_physical_audio_devices(kind: str = "source") -> list[tuple[str, str]]:
+    """Return list of (name, description) excluding monitor loopback sources."""
+    if not shutil.which("pactl"):
+        return []
+    sub = "sources" if kind == "source" else "sinks"
+    try:
+        p = subprocess.run(["pactl", "list", sub], capture_output=True, text=True, timeout=3, check=False)
+        if p.returncode != 0:
+            return []
+        out: list[tuple[str, str]] = []
+        cur_name = ""
+        cur_desc = ""
+        for ln in p.stdout.splitlines():
+            s = ln.strip()
+            if s.startswith("Name:"):
+                if cur_name and not (kind == "source" and (cur_name.lower().endswith(".monitor") or "monitor of " in cur_desc.lower())):
+                    out.append((cur_name, cur_desc or cur_name))
+                cur_name = s.split(":", 1)[1].strip()
+                cur_desc = ""
+            elif s.startswith("Description:") and cur_name:
+                cur_desc = s.split(":", 1)[1].strip()
+        if cur_name and not (kind == "source" and (cur_name.lower().endswith(".monitor") or "monitor of " in cur_desc.lower())):
+            out.append((cur_name, cur_desc or cur_name))
+        return out
+    except Exception:
+        return []
+
+
+def format_voice_diag_summary(st: dict[str, object]) -> str:
+    badge_map = {"green": "READY (GREEN)", "amber": "INITIALIZING / DEGRADED (AMBER)", "red": "UNAVAILABLE (RED)", "grey": "DISABLED / MUTED (GREY)"}
+    rd = badge_map.get(str(st.get("readiness", "amber")), "INITIALIZING (AMBER)")
+    lines = [
+        f"Readiness: {rd}",
+        f"State: {st.get('state', 'UNKNOWN')}  •  PipeWire: {'OK' if st.get('pipewire_ok') else 'OFF'}  •  Vision Core: {'OK' if st.get('daemon_ok') else 'OFF'}",
+        f"Whisper STT: {'OK' if st.get('whisper_ok') else 'MISSING'}  •  Piper TTS: {'OK' if st.get('piper_ok') else 'FALLBACK'}  •  espeak-ng: {'OK' if st.get('espeak_ok') else 'MISSING'}",
+        f"Mic: {st.get('selected_mic', 'auto')}  •  Muted: {'YES' if st.get('mic_muted') else 'NO'}  •  Level RMS: {st.get('last_rms', 0)}",
+        f"Last wake: {st.get('last_wake_at') or '-'}  •  RAM: {st.get('rss_mb', 0)} MB",
+        f"Last transcript: {st.get('last_transcript') or '-'}",
+        f"Last error: {st.get('last_error') or 'None'}",
+    ]
+    return "\n".join(lines)
+
+
+def test_speak_voice(gender: str) -> None:
+    msg = "Hello, I am Vision. Your voice setting is active."
+    piper_bin = Path("/opt/vision/venv/bin/piper")
+    model = Path("/usr/share/vision/voice/en_GB-alan-medium.onnx")
+    if gender == "male" and piper_bin.is_file() and model.is_file() and shutil.which("pw-play"):
+        cmd = f"printf '%s\\n' {msg!r} | {piper_bin} --model {model} --output-raw 2>/dev/null | pw-play --raw --rate 22050 --channels 1 --format s16 - 2>/dev/null || espeak-ng -v en-gb+m3 -s 162 {msg!r}"
+        subprocess.Popen(["sh", "-c", cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    elif shutil.which("espeak-ng"):
+        voice = "en-gb+f3" if gender == "female" else "en-gb+m3"
+        subprocess.Popen(["espeak-ng", "-v", voice, "-s", "162", msg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def fetch_specialist_agents_summary() -> str:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8765/api/agents", timeout=2.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        names = [str(a.get("name", "")) for a in data.get("agents", [])[:12] if a.get("name")]
+        count = int(data.get("count", len(names)))
+        if names:
+            more = f" (+{count - len(names)} more)" if count > len(names) else ""
+            return f"{count} active: " + ", ".join(names) + more
+    except Exception:
+        pass
+    return "Start Vision service to view auto-detected specialist agents."
+
+
+def read_battery_summary() -> str:
+    ps = Path("/sys/class/power_supply")
+    if ps.is_dir():
+        for entry in sorted(ps.glob("BAT*")):
+            cap = (entry / "capacity").read_text(encoding="utf-8").strip() if (entry / "capacity").is_file() else "?"
+            st = (entry / "status").read_text(encoding="utf-8").strip() if (entry / "status").is_file() else "Unknown"
+            return f"{cap}% ({st})"
+    return "AC Power (no battery detected)"
+
+
+def read_hardware_summary() -> tuple[str, str]:
+    cpu = "Unknown CPU"
+    if Path("/proc/cpuinfo").is_file():
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.lower().startswith("model name"):
+                cpu = line.split(":", 1)[1].strip()
+                break
+    ram = "Unknown RAM"
+    if Path("/proc/meminfo").is_file():
+        m = re.search(r"MemTotal:\s+(\d+)\s+kB", Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore"))
+        if m:
+            ram = f"{int(m.group(1)) / (1024 * 1024):.1f} GiB"
+    return cpu, ram
+
+
+def parse_start_page(argv: list[str]) -> str:
+    for i, a in enumerate(argv):
+        if a == "--page" and i + 1 < len(argv):
+            return argv[i + 1].strip().lower()
+    return "network"
+
+
+def main() -> int:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, Gtk
+
+    start_page = parse_start_page(sys.argv[1:])
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    win = Gtk.Window(title="Vision Control Center")
+    win.set_default_size(900, 640)
+    win.set_position(Gtk.WindowPosition.CENTER)
+    hb = Gtk.HeaderBar()
+    hb.set_show_close_button(True)
+    hb.set_decoration_layout("close,minimize,maximize:")
+    hb.set_title("Settings")
+    hb.set_subtitle("Vision OS Control Center • Built by Ansar Shaikh")
+    win.set_titlebar(hb)
+    win.connect("destroy", Gtk.main_quit)
+
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    win.add(outer)
+
+    body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+    outer.pack_start(body, True, True, 0)
+
+    stack = Gtk.Stack()
+    stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+    stack.set_transition_duration(150)
+
+    sidebar = Gtk.StackSidebar()
+    sidebar.set_stack(stack)
+    sidebar.set_size_request(210, -1)
+    body.pack_start(sidebar, False, False, 0)
+    body.pack_start(stack, True, True, 0)
+
+    status_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    status_bar.set_border_width(8)
+    status_label = Gtk.Label(label="Ready.")
+    status_label.set_halign(Gtk.Align.START)
+    status_label.get_style_context().add_class("sub")
+    status_bar.pack_start(status_label, True, True, 8)
+    outer.pack_start(status_bar, False, False, 0)
+
+    def make_page(page_id: str, sidebar_title: str, heading: str, subtitle: str) -> Gtk.Box:
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vbox.set_border_width(22)
+        h = Gtk.Label(label=heading)
+        h.set_halign(Gtk.Align.START)
+        h.get_style_context().add_class("page-title")
+        s = Gtk.Label(label=subtitle)
+        s.set_halign(Gtk.Align.START)
+        s.set_line_wrap(True)
+        s.get_style_context().add_class("sub")
+        vbox.pack_start(h, False, False, 0)
+        vbox.pack_start(s, False, False, 0)
+        sw.add(vbox)
+        stack.add_titled(sw, page_id, sidebar_title)
+        return vbox
+
+    def make_card(title: str, detail: str | None = None) -> tuple[Gtk.Box, Gtk.Label | None]:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.get_style_context().add_class("card")
+        t = Gtk.Label(label=title)
+        t.set_halign(Gtk.Align.START)
+        t.get_style_context().add_class("card-title")
+        box.pack_start(t, False, False, 0)
+        lbl = None
+        if detail is not None:
+            lbl = Gtk.Label(label=detail)
+            lbl.set_halign(Gtk.Align.START)
+            lbl.set_line_wrap(True)
+            lbl.get_style_context().add_class("card-detail")
+            box.pack_start(lbl, False, False, 0)
+        return box, lbl
+
+    def add_btn_row(parent: Gtk.Box, items: list[tuple[str, object, bool]]) -> None:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for text, cb, accent in items:
+            b = Gtk.Button(label=text)
+            b.get_style_context().add_class("accent" if accent else "action")
+            b.connect("clicked", cb)
+            row.pack_start(b, False, False, 0)
+        parent.pack_start(row, False, False, 0)
+
+    # 1. Wi-Fi & Network
+    p_net = make_page("network", "Wi-Fi & Network", "Wi-Fi & Network", "Manage wireless, Ethernet, VPN, and proxy connections.")
+    net_state = run_out(["nmcli", "-t", "-f", "STATE", "general"]) if shutil.which("nmcli") else "NetworkManager"
+    wifi_radio = run_out(["nmcli", "radio", "wifi"]) if shutil.which("nmcli") else "unknown"
+    c, net_lbl = make_card("Connection Status", f"State: {net_state}  •  Wi-Fi Radio: {wifi_radio}")
+
+    def set_wifi(state: str) -> None:
+        run_out(["nmcli", "radio", "wifi", state])
+        cur = run_out(["nmcli", "-t", "-f", "STATE", "general"])
+        rad = run_out(["nmcli", "radio", "wifi"])
+        assert net_lbl is not None
+        net_lbl.set_text(f"State: {cur}  •  Wi-Fi Radio: {rad}")
+        status_label.set_text(f"Wi-Fi radio turned {state}.")
+
+    add_btn_row(c, [
+        ("Network Connections", lambda *_: launch(["nm-connection-editor"]), True),
+        ("Wi-Fi On", lambda *_: set_wifi("on"), False),
+        ("Wi-Fi Off", lambda *_: set_wifi("off"), False),
+    ])
+    p_net.pack_start(c, False, False, 0)
+
+    # 2. Bluetooth
+    p_bt = make_page("bluetooth", "Bluetooth", "Bluetooth", "Pair wireless headphones, speakers, mice, and keyboards.")
+    c, bt_lbl = make_card("Bluetooth Adapter", "Use Bluetooth Manager to pair and trust devices.")
+
+    def set_bt(power: str) -> None:
+        out = run_out(["bluetoothctl", "power", power])
+        status_label.set_text(f"Bluetooth power {power}: {out}")
+
+    add_btn_row(c, [
+        ("Open Bluetooth Manager", lambda *_: launch(["blueman-manager"]), True),
+        ("Turn On", lambda *_: set_bt("on"), False),
+        ("Turn Off", lambda *_: set_bt("off"), False),
+    ])
+    p_bt.pack_start(c, False, False, 0)
+
+    # 3. Sound & Microphone
+    p_snd = make_page("sound", "Sound & Mic", "Sound & Microphone", "Adjust output volume, microphone privacy, and audio devices.")
+    has_sink, sink_pct, sink_muted = get_output_volume()
+    c_out, out_lbl = make_card("Output Volume", f"{'Muted' if sink_muted else f'{sink_pct}%'}" if has_sink else "No audio output device detected")
+    vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
+    vol_scale.set_value(sink_pct)
+    vol_scale.set_sensitive(has_sink)
+    vol_scale.set_value_pos(Gtk.PositionType.RIGHT)
+
+    def on_vol_change(scale: Gtk.Scale) -> None:
+        val = int(round(scale.get_value()))
+        run_out(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{val}%"])
+        assert out_lbl is not None
+        out_lbl.set_text(f"{val}%")
+
+    vol_scale.connect("value-changed", on_vol_change)
+    c_out.pack_start(vol_scale, False, False, 0)
+    add_btn_row(c_out, [
+        ("Mute / Unmute Output", lambda *_: (run_out(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]), status_label.set_text("Toggled output mute.")), False),
+        ("Open Audio Mixer", lambda *_: launch(["pavucontrol"]), True),
+    ])
+    p_snd.pack_start(c_out, False, False, 0)
+
+    has_mic, mic_state = get_mic_status()
+    c_mic, mic_lbl = make_card("Microphone Privacy", f"Status: {mic_state}")
+    mic_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    btn_mic_mute = Gtk.Button(label="Toggle Mic Mute")
+    btn_mic_mute.get_style_context().add_class("accent")
+    btn_mic_mute.set_sensitive(has_mic)
+
+    def on_toggle_mic(*_args: object) -> None:
+        avail, _ = get_mic_status()
+        assert mic_lbl is not None
+        if not avail:
+            mic_lbl.set_text("Status: No microphone detected (audio driver/device unavailable)")
+            btn_mic_mute.set_sensitive(False)
+            status_label.set_text("No default microphone found.")
+            return
+        run_out(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
+        now_ok, new_st = get_mic_status()
+        mic_lbl.set_text(f"Status: {new_st}")
+        btn_mic_mute.set_sensitive(now_ok)
+        status_label.set_text(f"Microphone: {new_st}")
+
+    btn_mic_mute.connect("clicked", on_toggle_mic)
+    mic_row.pack_start(btn_mic_mute, False, False, 0)
+    c_mic.pack_start(mic_row, False, False, 0)
+    p_snd.pack_start(c_mic, False, False, 0)
+
+    vprefs = load_voice_prefs()
+    c_voice, voice_lbl = make_card("Vision Voice, Wake Word & Diagnostics", format_voice_diag_summary(read_voice_runtime_status()))
+    assert voice_lbl is not None
+    cb_voice_en = Gtk.CheckButton(label="Enable Vision voice assistant")
+    cb_voice_en.set_active(bool(vprefs["enabled"]))
+    cb_wake_en = Gtk.CheckButton(label='Enable "Hey Vision" wake-word listening')
+    cb_wake_en.set_active(bool(vprefs["wake_enabled"]))
+    cb_short_wake = Gtk.CheckButton(label='Also allow short "Vision" wake word')
+    cb_short_wake.set_active(bool(vprefs["allow_short_wake"]))
+
+    voice_combo = Gtk.ComboBoxText()
+    voice_combo.append("male", "Male (Piper British)")
+    voice_combo.append("female", "Female (espeak-ng)")
+    voice_combo.set_active_id(str(vprefs["gender"]))
+
+    wsens_combo = Gtk.ComboBoxText()
+    wsens_combo.append("normal", "Wake: Normal")
+    wsens_combo.append("high", "Wake: High Sensitivity")
+    wsens_combo.append("strict", "Wake: Strict (Low False Trigger)")
+    wsens_combo.set_active_id(str(vprefs["wake_sensitivity"]))
+
+    mic_combo = Gtk.ComboBoxText()
+    mic_combo.append("", "Auto-select physical microphone")
+    for dev_name, dev_desc in list_physical_audio_devices("source"):
+        mic_combo.append(dev_name, dev_desc[:56])
+    mic_combo.set_active_id(str(vprefs.get("selected_mic", "")) or "")
+    if mic_combo.get_active_id() is None:
+        mic_combo.set_active_id("")
+
+    spk_combo = Gtk.ComboBoxText()
+    spk_combo.append("", "Auto-select default speakers")
+    for dev_name, dev_desc in list_physical_audio_devices("sink"):
+        spk_combo.append(dev_name, dev_desc[:56])
+    spk_combo.set_active_id(str(vprefs.get("selected_speaker", "")) or "")
+    if spk_combo.get_active_id() is None:
+        spk_combo.set_active_id("")
+
+    sens_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0005, 0.020, 0.0005)
+    sens_scale.set_digits(4)
+    sens_scale.set_value(float(vprefs.get("mic_sensitivity", 0.0015)))
+    sens_scale.set_value_pos(Gtk.PositionType.RIGHT)
+
+    cb_always_speak = Gtk.CheckButton(label="Always speak back replies")
+    cb_always_speak.set_active(bool(vprefs["always_speak"]))
+    cb_progress = Gtk.CheckButton(label="Announce what Vision is doing while working")
+    cb_progress.set_active(bool(vprefs["speak_progress"]))
+
+    def persist_voice(*_args: object) -> None:
+        save_voice_prefs({
+            "enabled": cb_voice_en.get_active(),
+            "wake_enabled": cb_wake_en.get_active(),
+            "allow_short_wake": cb_short_wake.get_active(),
+            "gender": voice_combo.get_active_id() or "male",
+            "always_speak": cb_always_speak.get_active(),
+            "speak_progress": cb_progress.get_active(),
+            "selected_mic": mic_combo.get_active_id() or "",
+            "selected_speaker": spk_combo.get_active_id() or "",
+            "mic_sensitivity": round(sens_scale.get_value(), 4),
+            "wake_sensitivity": wsens_combo.get_active_id() or "normal",
+        })
+        voice_lbl.set_text(format_voice_diag_summary(read_voice_runtime_status()))
+        status_label.set_text("Voice settings saved (applied automatically).")
+
+    for widget, sig in (
+        (cb_voice_en, "toggled"),
+        (cb_wake_en, "toggled"),
+        (cb_short_wake, "toggled"),
+        (voice_combo, "changed"),
+        (wsens_combo, "changed"),
+        (mic_combo, "changed"),
+        (spk_combo, "changed"),
+        (sens_scale, "value-changed"),
+        (cb_always_speak, "toggled"),
+        (cb_progress, "toggled"),
+    ):
+        widget.connect(sig, persist_voice)
+
+    vrow1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    vrow1.pack_start(voice_combo, False, False, 0)
+    vrow1.pack_start(wsens_combo, False, False, 0)
+    btn_test_voice = Gtk.Button(label="Test Speakers / TTS")
+    btn_test_voice.get_style_context().add_class("accent")
+    btn_test_voice.connect("clicked", lambda *_: test_speak_voice(voice_combo.get_active_id() or "male"))
+    vrow1.pack_start(btn_test_voice, False, False, 0)
+
+    def run_diag_export(*_args: object) -> None:
+        out_path = str(Path.home() / "vision-voice-diag.txt")
+        msg = run_out(["/usr/local/bin/vision-voice-diag", "--export", out_path], timeout=20)
+        status_label.set_text(msg)
+
+    def reset_voice_settings(*_args: object) -> None:
+        save_voice_prefs(dict(DEFAULT_VOICE_PREFS))
+        cb_voice_en.set_active(True)
+        cb_wake_en.set_active(True)
+        cb_short_wake.set_active(True)
+        voice_combo.set_active_id("male")
+        wsens_combo.set_active_id("normal")
+        mic_combo.set_active_id("")
+        spk_combo.set_active_id("")
+        sens_scale.set_value(0.0015)
+        cb_always_speak.set_active(True)
+        cb_progress.set_active(True)
+        status_label.set_text("Voice settings reset to defaults.")
+
+    c_voice.pack_start(cb_voice_en, False, False, 0)
+    c_voice.pack_start(cb_wake_en, False, False, 0)
+    c_voice.pack_start(cb_short_wake, False, False, 0)
+    c_voice.pack_start(vrow1, False, False, 0)
+    c_voice.pack_start(mic_combo, False, False, 0)
+    c_voice.pack_start(spk_combo, False, False, 0)
+    sens_lbl = Gtk.Label(label="Microphone sensitivity (lower = picks up quieter speech):")
+    sens_lbl.set_halign(Gtk.Align.START)
+    sens_lbl.get_style_context().add_class("card-detail")
+    c_voice.pack_start(sens_lbl, False, False, 0)
+    c_voice.pack_start(sens_scale, False, False, 0)
+    c_voice.pack_start(cb_always_speak, False, False, 0)
+    c_voice.pack_start(cb_progress, False, False, 0)
+    add_btn_row(c_voice, [
+        ("Test Mic & STT", lambda *_: launch(["foot", "-e", "sh", "-c", "/usr/local/bin/vision-voice-diag --test-mic; echo; read -p 'Press Enter...' _"]), False),
+        ("Restart Voice", lambda *_: status_label.set_text(run_out(["systemctl", "--user", "restart", "vision-voice.service"])), False),
+        ("Export Logs", run_diag_export, False),
+        ("Reset", reset_voice_settings, False),
+    ])
+    p_snd.pack_start(c_voice, False, False, 0)
+
+    # 4. Displays & Brightness
+    p_disp = make_page("display", "Displays & Brightness", "Displays & Brightness", "Control screen brightness, external monitors, resolution, and animations.")
+    has_bl, bl_pct = get_brightness()
+    c_bl, bl_lbl = make_card("Screen Brightness", f"{bl_pct}%" if has_bl else "No laptop backlight device detected (use monitor buttons on external displays).")
+    bl_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 5)
+    bl_scale.set_value(bl_pct)
+    bl_scale.set_sensitive(has_bl)
+    bl_scale.set_value_pos(Gtk.PositionType.RIGHT)
+
+    def apply_brightness(val: int) -> None:
+        v = max(5, min(100, val))
+        out = run_out(["brightnessctl", "set", f"{v}%"])
+        assert bl_lbl is not None
+        bl_lbl.set_text(f"{v}%")
+        status_label.set_text(f"Brightness set to {v}% ({out.splitlines()[0] if out else 'OK'})")
+
+    bl_scale.connect("value-changed", lambda sc: apply_brightness(int(round(sc.get_value()))))
+    c_bl.pack_start(bl_scale, False, False, 0)
+    if has_bl:
+        add_btn_row(c_bl, [(f"{v}%", lambda *_, pct=v: bl_scale.set_value(pct), False) for v in (25, 50, 75, 100)])
+    p_disp.pack_start(c_bl, False, False, 0)
+
+    c_mon, _ = make_card("Monitors, Resolution & Scale", "Arrange dual monitors, set refresh rate, orientation, and HiDPI scaling.")
+    add_btn_row(c_mon, [
+        ("Display Settings (wdisplays)", lambda *_: launch(["wdisplays"]), True),
+        ("Window Effects (wcm)", lambda *_: launch(["wcm"]), False),
+        ("Toggle Reduced Motion", lambda *_: status_label.set_text(run_out(["/usr/local/bin/vision-toggle-motion", "toggle"])), False),
+    ])
+    p_disp.pack_start(c_mon, False, False, 0)
+
+    # 5. Appearance & Wallpaper
+    p_app = make_page("appearance", "Appearance", "Appearance & Wallpaper", "Customize desktop wallpaper, theme, icons, and cursor.")
+    cur_wp = str(DEFAULT_WALLPAPER)
+    if WALLPAPER_STATE.is_file():
+        saved = WALLPAPER_STATE.read_text(encoding="utf-8", errors="ignore").strip()
+        if Path(saved).is_file():
+            cur_wp = saved
+    c_wp, wp_lbl = make_card("Desktop Wallpaper", f"Current: {cur_wp}")
+
+    def apply_wallpaper(img_path: str) -> None:
+        p = Path(img_path)
+        if not p.is_file():
+            status_label.set_text("Selected wallpaper file does not exist.")
+            return
+        WALLPAPER_STATE.parent.mkdir(parents=True, exist_ok=True)
+        WALLPAPER_STATE.write_text(str(p) + "\n", encoding="utf-8")
+        subprocess.run(["pkill", "-x", "swaybg"], stderr=subprocess.DEVNULL, check=False)
+        subprocess.Popen(["swaybg", "-i", str(p), "-m", "fill"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        assert wp_lbl is not None
+        wp_lbl.set_text(f"Current: {p}")
+        status_label.set_text(f"Wallpaper updated: {p.name}")
+
+    def choose_wallpaper(*_args: object) -> None:
+        dlg = Gtk.FileChooserDialog(title="Choose Wallpaper Image", transient_for=win, action=Gtk.FileChooserAction.OPEN)
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("Images (PNG, JPG, WebP)")
+        for pat in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+            flt.add_pattern(pat)
+        dlg.add_filter(flt)
+        if dlg.run() == Gtk.ResponseType.OK:
+            apply_wallpaper(dlg.get_filename())
+        dlg.destroy()
+
+    add_btn_row(c_wp, [
+        ("Choose Image...", choose_wallpaper, True),
+        ("Reset Vision Default", lambda *_: apply_wallpaper(str(DEFAULT_WALLPAPER)), False),
+    ])
+    p_app.pack_start(c_wp, False, False, 0)
+    c_theme, _ = make_card("Theme Details", "Dark Obsidian / Reactor Crimson  •  Icons: Papirus-Dark  •  Cursor: Bibata-Modern-Ice  •  Font: Inter")
+    p_app.pack_start(c_theme, False, False, 0)
+
+    # 6. Power & Battery
+    p_pwr = make_page("power", "Power & Battery", "Power & Battery", "Balance battery life and CPU performance.")
+    bat_info = read_battery_summary()
+    power_prof = run_out(["powerprofilesctl", "get"]) if shutil.which("powerprofilesctl") else "balanced"
+    c_pwr, pwr_lbl = make_card("Battery & Power Mode", f"Battery: {bat_info}  •  Active Profile: {power_prof}")
+
+    def on_set_profile(prof: str) -> None:
+        out = run_out(["powerprofilesctl", "set", prof])
+        cur = run_out(["powerprofilesctl", "get"]) if shutil.which("powerprofilesctl") else prof
+        assert pwr_lbl is not None
+        pwr_lbl.set_text(f"Battery: {read_battery_summary()}  •  Active Profile: {cur}")
+        status_label.set_text(f"Power profile: {prof} ({out})")
+
+    add_btn_row(c_pwr, [
+        ("Power Saver", lambda *_: on_set_profile("power-saver"), False),
+        ("Balanced", lambda *_: on_set_profile("balanced"), True),
+        ("Performance", lambda *_: on_set_profile("performance"), False),
+        ("Lock Screen", lambda *_: launch(["swaylock", "-f", "-c", "09090d"]), False),
+    ])
+    p_pwr.pack_start(c_pwr, False, False, 0)
+
+    # 7. Keyboard & Mouse
+    p_in = make_page("input", "Keyboard & Mouse", "Keyboard, Touchpad & Shortcuts", "Configure pointer behavior and view desktop shortcuts.")
+    c_tp, _ = make_card("Touchpad & Mouse", "Changes save to ~/.config/wayfire.ini and apply immediately on reload/re-login.")
+    cb_nat = Gtk.CheckButton(label="Natural scrolling")
+    cb_nat.set_active(read_wayfire_input_bool("natural_scroll", True))
+    cb_nat.connect("toggled", lambda w: status_label.set_text("Natural scrolling saved." if set_wayfire_input_bool("natural_scroll", w.get_active()) else "wayfire.ini missing."))
+    cb_tap = Gtk.CheckButton(label="Tap to click")
+    cb_tap.set_active(read_wayfire_input_bool("tap_to_click", True))
+    cb_tap.connect("toggled", lambda w: status_label.set_text("Tap to click saved." if set_wayfire_input_bool("tap_to_click", w.get_active()) else "wayfire.ini missing."))
+    c_tp.pack_start(cb_nat, False, False, 0)
+    c_tp.pack_start(cb_tap, False, False, 0)
+    p_in.pack_start(c_tp, False, False, 0)
+
+    shortcuts = (
+        "Windows / Super      Open Vision Search\n"
+        "Super + Space        Open Vision Search\n"
+        "Super + A            All Applications\n"
+        "Super + Enter        Open Terminal (also Ctrl + Alt + T)\n"
+        "Super + E            Open Files (Thunar)\n"
+        "Super + B            Open Browser (Chromium)\n"
+        "Super + V            Open Vision AI HUD\n"
+        "Alt + F4 / Super + Q Close active window\n"
+        "Super + Tab          Workspaces / Mission Control\n"
+        "Super + L            Lock screen\n"
+        "Super + Shift + 4    Area screenshot\n"
+        "Ctrl + Alt + Space   Voice Push-to-Talk"
+    )
+    c_sc, _ = make_card("Keyboard Shortcuts")
+    sc_lbl = Gtk.Label(label=shortcuts)
+    sc_lbl.set_halign(Gtk.Align.START)
+    sc_lbl.set_selectable(True)
+    sc_lbl.get_style_context().add_class("mono")
+    c_sc.pack_start(sc_lbl, False, False, 0)
+    p_in.pack_start(c_sc, False, False, 0)
+
+    # 8. Date & Time
+    p_dt = make_page("datetime", "Date & Time", "Date, Time & Timezone", "View system clock, NTP synchronization, and timezone.")
+    tz_info = run_out(["timedatectl", "status"]) if shutil.which("timedatectl") else "timedatectl unavailable"
+    c_dt, _ = make_card("System Clock Status")
+    dt_lbl = Gtk.Label(label=tz_info)
+    dt_lbl.set_halign(Gtk.Align.START)
+    dt_lbl.set_selectable(True)
+    dt_lbl.get_style_context().add_class("mono")
+    c_dt.pack_start(dt_lbl, False, False, 0)
+    tz_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    tz_entry = Gtk.Entry()
+    tz_entry.set_placeholder_text("e.g. Asia/Kolkata, UTC, America/New_York")
+
+    def on_set_tz(*_args: object) -> None:
+        tz = tz_entry.get_text().strip()
+        if not re.fullmatch(r"[A-Za-z0-9_+\-/]{2,64}", tz):
+            status_label.set_text("Enter a valid IANA timezone (e.g. Asia/Kolkata).")
+            return
+        out = run_out(["pkexec", "timedatectl", "set-timezone", tz], timeout=30)
+        dt_lbl.set_text(run_out(["timedatectl", "status"]))
+        status_label.set_text(f"Timezone update: {out}")
+
+    btn_tz = Gtk.Button(label="Set Timezone")
+    btn_tz.get_style_context().add_class("accent")
+    btn_tz.connect("clicked", on_set_tz)
+    tz_row.pack_start(tz_entry, True, True, 0)
+    tz_row.pack_start(btn_tz, False, False, 0)
+    c_dt.pack_start(tz_row, False, False, 0)
+    p_dt.pack_start(c_dt, False, False, 0)
+
+    # 9. Users & Privacy
+    p_usr = make_page("users", "Users & Privacy", "Users, Accounts & Privacy", "Local user account info, credential vault, and AI privacy controls.")
+    uname = getpass.getuser()
+    groups = ", ".join(sorted(g.gr_name for g in grp.getgrall() if uname in g.gr_mem)) or uname
+    c_usr, _ = make_card("Active User", f"User: {uname}  •  Host: {socket.gethostname()}\nGroups: {groups}")
+    add_btn_row(c_usr, [
+        ("Vision Learning Center", lambda *_: launch(["/usr/local/bin/vision-learning-center"]), True),
+        ("Lock Screen", lambda *_: launch(["swaylock", "-f", "-c", "09090d"]), False),
+    ])
+    p_usr.pack_start(c_usr, False, False, 0)
+
+    # 10. Apps & Software
+    p_apps = make_page("apps", "Apps & Software", "Apps, APT & Software Store", "Install any Linux app via Vision Store (APT/Flathub), AppImage, or Terminal.")
+    c_apps, _ = make_card("Software Sources", "Debian 13 (main, contrib, non-free-firmware) + Flathub + AppImage (libfuse2)")
+    add_btn_row(c_apps, [
+        ("Open Vision Store", lambda *_: launch(["/usr/local/bin/vision-store"]), True),
+        ("All Applications", lambda *_: launch(["xfce4-appfinder"]), False),
+        ("Open Terminal", lambda *_: launch(["foot"]), False),
+    ])
+    tip = Gtk.Label(label="Install from Terminal:  sudo apt update && sudo apt install <package-name>")
+    tip.set_halign(Gtk.Align.START)
+    tip.set_selectable(True)
+    tip.get_style_context().add_class("mono")
+    c_apps.pack_start(tip, False, False, 0)
+    p_apps.pack_start(c_apps, False, False, 0)
+
+    # 11. Accessibility
+    p_a11y = make_page("accessibility", "Accessibility", "Accessibility", "Screen reader, motion sensitivity, and readable UI controls.")
+    c_a11y, _ = make_card("Assistive Tools", "Use Orca screen reader or enable Reduced Motion for lower-end hardware.")
+    add_btn_row(c_a11y, [
+        ("Start Orca Screen Reader", lambda *_: launch(["orca"]), True),
+        ("Toggle Reduced Motion", lambda *_: status_label.set_text(run_out(["/usr/local/bin/vision-toggle-motion", "toggle"])), False),
+    ])
+    p_a11y.pack_start(c_a11y, False, False, 0)
+
+    # 12. Security & About
+    p_about = make_page("about", "About & Security", "About Vision OS & Security", "System specifications, sealed integrity verification, and diagnostics.")
+    verify_ok, verify_detail = verify_sealed_pack()
+    cpu_name, ram_total = read_hardware_summary()
+    c_sec, sec_lbl = make_card("Sealed OS Integrity", f"Status: {verify_ok}")
+    assert sec_lbl is not None
+    sec_lbl.set_tooltip_text(verify_detail)
+
+    def on_verify_seal(*_args: object) -> None:
+        st, detail = verify_sealed_pack()
+        sec_lbl.set_text(f"Status: {st}")
+        sec_lbl.set_tooltip_text(detail)
+        status_label.set_text(detail)
+
+    add_btn_row(c_sec, [
+        ("Verify Seal Now", on_verify_seal, True),
+        ("App Diagnostics", lambda *_: status_label.set_text(run_out(["/usr/local/bin/vision-app-diag", "--short"])), False),
+    ])
+    p_about.pack_start(c_sec, False, False, 0)
+
+    c_agents, agents_lbl = make_card("Auto-Detected AI Specialist Agents", fetch_specialist_agents_summary())
+    assert agents_lbl is not None
+    add_btn_row(c_agents, [
+        ("Refresh Agents", lambda *_: agents_lbl.set_text(fetch_specialist_agents_summary()), False),
+        ("Learning Center", lambda *_: launch(["/usr/local/bin/vision-learning-center"]), False),
+    ])
+    p_about.pack_start(c_agents, False, False, 0)
+
+    c_sys, _ = make_card(
+        "About This Computer",
+        f"OS: Vision OS 0.1 (Debian 13 Trixie Core)\n"
+        f"Built by: Ansar Shaikh\n"
+        f"Kernel: Linux {platform.release()}\n"
+        f"Processor: {cpu_name}\n"
+        f"Memory: {ram_total}\n"
+        f"Hostname: {socket.gethostname()}\n"
+        f"Desktop: Wayfire (Wayland)",
+    )
+    p_about.pack_start(c_sys, False, False, 0)
+
+    win.show_all()
+    if stack.get_child_by_name(start_page) is not None:
+        stack.set_visible_child_name(start_page)
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -13,10 +13,21 @@ NotifyCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
 class VisionScheduler:
-    def __init__(self, memory: VisionMemory, on_reminder: NotifyCallback, poll_seconds: float = 2.0) -> None:
+    def __init__(
+        self,
+        memory: VisionMemory,
+        on_reminder: NotifyCallback,
+        poll_seconds: float = 2.0,
+        *,
+        on_idle_learning: Callable[[], Awaitable[None]] | None = None,
+        learning_interval_seconds: float = 300.0,
+    ) -> None:
         self.memory = memory
         self.on_reminder = on_reminder
         self.poll_seconds = poll_seconds
+        self.on_idle_learning = on_idle_learning
+        self.learning_interval_seconds = learning_interval_seconds
+        self._last_learning_ts = 0.0
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
 
@@ -44,6 +55,11 @@ class VisionScheduler:
                         "reminder_fired", rem, tool_name="scheduler", risk_tier="safe", decision="auto"
                     )
                     await self.on_reminder(rem)
+                if self.on_idle_learning is not None:
+                    now_ts = asyncio.get_running_loop().time()
+                    if now_ts - self._last_learning_ts >= self.learning_interval_seconds:
+                        self._last_learning_ts = now_ts
+                        await self.on_idle_learning()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

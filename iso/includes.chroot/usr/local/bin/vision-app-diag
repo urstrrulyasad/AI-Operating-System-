@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Vision OS Default Application Ecosystem Diagnostics.
+
+Validates declared default app binaries, XDG .desktop entries, MIME associations,
+Flatpak/Flathub/AppImage support, desktop portals, memory management, power,
+keyring, and accessibility components. Outputs readable summary or JSON.
+"""
+
+from __future__ import annotations
+
+import configparser
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REQUIRED_BINS = (
+    "wayfire", "waybar", "wf-dock", "fuzzel", "mako", "swaybg", "swaylock", "swayidle",
+    "grim", "slurp", "foot", "thunar", "chromium", "mousepad", "gnome-calculator",
+    "xfce4-appfinder", "xarchiver", "pavucontrol", "evince", "ristretto", "vlc",
+    "gnome-system-monitor", "htop", "gparted", "nm-connection-editor", "blueman-manager",
+    "flatpak", "fusermount3", "xdg-open", "xdg-mime", "pkexec", "lxpolkit",
+    "Xwayland", "wpctl", "brightnessctl", "git", "curl", "wget", "nano", "file", "7z",
+)
+
+MIME_CHECKS = (
+    "text/plain",
+    "application/pdf",
+    "image/png",
+    "video/mp4",
+    "inode/directory",
+    "x-scheme-handler/https",
+)
+
+
+def main() -> int:
+    short = "--short" in sys.argv
+    as_json = "--json" in sys.argv
+
+    bins_ok = {b: shutil.which(b) is not None for b in REQUIRED_BINS}
+    missing_bins = [b for b, ok in bins_ok.items() if not ok]
+
+    # Validate .desktop files
+    desktop_errors: list[str] = []
+    desktop_count = 0
+    for d in (Path("/usr/share/applications"), Path("/var/lib/flatpak/exports/share/applications")):
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.desktop")):
+            desktop_count += 1
+            cp = configparser.ConfigParser(interpolation=None, strict=False)
+            try:
+                cp.read(f, encoding="utf-8")
+                if not cp.has_section("Desktop Entry"):
+                    desktop_errors.append(f"{f.name}: missing [Desktop Entry]")
+            except Exception as exc:
+                desktop_errors.append(f"{f.name}: {exc}")
+
+    # Check MIME defaults
+    mime_map: dict[str, str] = {}
+    if shutil.which("xdg-mime"):
+        for mt in MIME_CHECKS:
+            p = subprocess.run(["xdg-mime", "query", "default", mt], capture_output=True, text=True, timeout=3, check=False)
+            mime_map[mt] = p.stdout.strip() or "UNSET"
+
+    # Check compatibility components
+    compat = {
+        "libfuse2": any(Path("/usr/lib/x86_64-linux-gnu").glob("libfuse.so.2*")),
+        "flathub_configured": Path("/var/lib/flatpak/repo/config").is_file()
+        and "https://dl.flathub.org/repo/" in Path("/var/lib/flatpak/repo/config").read_text(encoding="utf-8", errors="ignore"),
+        "portal_wlr": Path("/usr/share/xdg-desktop-portal/portals/wlr.portal").is_file(),
+        "portal_gtk": Path("/usr/share/xdg-desktop-portal/portals/gtk.portal").is_file(),
+        "zram_config": Path("/etc/systemd/zram-generator.conf").is_file(),
+        "earlyoom_config": Path("/etc/default/earlyoom").is_file(),
+        "upower": shutil.which("upower") is not None,
+        "power_profiles": shutil.which("powerprofilesctl") is not None,
+        "gnome_keyring": shutil.which("gnome-keyring-daemon") is not None,
+        "orca_a11y": shutil.which("orca") is not None,
+    }
+
+    report = {
+        "required_bins_total": len(REQUIRED_BINS),
+        "missing_bins": missing_bins,
+        "desktop_files_checked": desktop_count,
+        "desktop_errors": desktop_errors,
+        "mime_defaults": mime_map,
+        "compat": compat,
+    }
+
+    if as_json:
+        print(json.dumps(report, indent=2))
+    elif short:
+        print(f"Apps: {len(REQUIRED_BINS)-len(missing_bins)}/{len(REQUIRED_BINS)} | Desktop entries: {desktop_count} ({len(desktop_errors)} err) | Missing: {len(missing_bins)}")
+    else:
+        print(f"[vision-app-diag] Bins: {len(REQUIRED_BINS)-len(missing_bins)}/{len(REQUIRED_BINS)} OK")
+        if missing_bins:
+            print(f"[vision-app-diag] Missing: {', '.join(missing_bins)}")
+        print(f"[vision-app-diag] Desktop entries checked: {desktop_count}, errors: {len(desktop_errors)}")
+        print("[vision-app-diag] Compatibility:", json.dumps(compat))
+        print("[vision-app-diag] MIME defaults:", json.dumps(mime_map))
+
+    return 0 if not missing_bins and not desktop_errors else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

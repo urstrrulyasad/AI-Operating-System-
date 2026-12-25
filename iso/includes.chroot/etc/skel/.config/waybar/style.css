@@ -1,0 +1,202 @@
+* {
+  font-family: "Inter", "JetBrains Mono", sans-serif;
+  font-size: 12.5px;
+  font-weight: 500;
+  border: none;
+  border-radius: 0;
+  min-height: 0;
+}
+
+window#waybar.topbar {
+  background: linear-gradient(180deg, rgba(16, 18, 26, 0.88), rgba(9, 10, 16, 0.82));
+  color: #eef1f6;
+  border-bottom: 1px solid rgba(203, 213, 225, 0.18);
+  transition: background 200ms ease;
+}
+
+window#waybar.dock {
+  background: rgba(11, 13, 20, 0.82);
+  color: #f4f4f5;
+  border: 1px solid rgba(203, 213, 225, 0.24);
+  border-radius: 18px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65), 0 0 16px rgba(255, 31, 61, 0.14);
+}
+
+#custom-logo {
+  color: #ff1f3d;
+  font-size: 15px;
+  font-weight: 700;
+  padding: 0 6px 0 14px;
+}
+
+#custom-osname {
+  color: #ffffff;
+  font-weight: 700;
+  padding: 0 10px 0 2px;
+  letter-spacing: 0.2px;
+}
+
+#clock {
+  color: #ffffff;
+  font-weight: 600;
+  padding: 0 12px;
+}
+
+#custom-apps,
+#custom-terminal,
+#custom-files,
+#custom-browser,
+#custom-settings,
+#custom-installer,
+#custom-visionsearch,
+#custom-visionhud,
+#custom-mic,
+#backlight,
+#memory,
+#cpu,
+#pulseaudio,
+#network,
+#battery,
+#tray,
+#custom-power {
+  padding: 0 8px;
+  margin: 4px 1px;
+  border-radius: 7px;
+  color: #e4e4e7;
+  transition: background 150ms ease, color 150ms ease;
+}
+
+#custom-apps:hover,
+#custom-terminal:hover,
+#custom-files:hover,
+#custom-browser:hover,
+#custom-settings:hover,
+#custom-visionsearch:hover,
+#custom-mic:hover,
+#backlight:hover,
+#memory:hover,
+#cpu:hover,
+#pulseaudio:hover,
+#network:hover,
+#battery:hover,
+#custom-power:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+#custom-mic {
+  background: rgba(16, 185, 129, 0.16);
+  color: #a7f3d0;
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  font-weight: 600;
+  font-size: 11px;
+  padding: 0 8px;
+  margin: 4px 3px;
+}
+
+#custom-installer {
+  background: rgba(16, 185, 129, 0.22);
+  color: #a7f3d0;
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  font-weight: 700;
+  padding: 0 10px;
+  margin: 4px 4px;
+}
+
+#custom-installer:hover {
+  background: rgba(16, 185, 129, 0.38);
+  color: #ffffff;
+}
+
+#custom-visionhud {
+  background: rgba(225, 29, 72, 0.26);
+  color: #ffe4e6;
+  border: 1px solid rgba(244, 63, 94, 0.45);
+  font-weight: 700;
+  padding: 0 10px;
+  margin: 4px 4px;
+}
+
+#custom-visionhud:hover {
+  background: rgba(225, 29, 72, 0.45);
+  color: #ffffff;
+}
+
+#custom-visionsearch {
+  font-size: 12px;
+}
+
+#custom-power {
+  color: #fda4af;
+  margin-right: 10px;
+  font-size: 14px;
+}
+
+#battery.warning {
+  color: #fde047;
+}
+
+#battery.critical {
+  color: #fb7185;
+}
+
+/* Bottom floating desktop dock */
+#custom-dock-allapps,
+#custom-dock-search,
+#custom-dock-terminal,
+#custom-dock-files,
+#custom-dock-browser,
+#custom-dock-ai,
+#custom-dock-store,
+#custom-dock-settings {
+  padding: 7px 11px;
+  margin: 6px 2px;
+  border-radius: 12px;
+  color: #f4f4f5;
+  font-weight: 600;
+  font-size: 12px;
+  transition: background 150ms ease, color 150ms ease;
+}
+
+#custom-dock-allapps {
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  margin-left: 8px;
+}
+
+#custom-dock-ai {
+  background: rgba(225, 29, 72, 0.26);
+  color: #ffe4e6;
+  border: 1px solid rgba(244, 63, 94, 0.45);
+}
+
+#custom-dock-allapps:hover,
+#custom-dock-search:hover,
+#custom-dock-terminal:hover,
+#custom-dock-files:hover,
+#custom-dock-browser:hover,
+#custom-dock-store:hover,
+#custom-dock-settings:hover {
+  background: rgba(255, 255, 255, 0.20);
+  color: #ffffff;
+}
+
+#custom-dock-ai:hover {
+  background: rgba(225, 29, 72, 0.48);
+  color: #ffffff;
+}
+
+#taskbar button {
+  padding: 0 7px;
+  margin: 6px 2px;
+  border-radius: 10px;
+  transition: background 150ms ease;
+}
+
+#taskbar button.active {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+#taskbar button:hover {
+  background: rgba(255, 255, 255, 0.12);
+}

@@ -2,19 +2,68 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
+from .prefs import load_voice_prefs as _load_voice_prefs
+
+VOICE_PREFS_PATH = Path.home() / ".config" / "vision-voice.json"
+
+
+def load_voice_prefs(prefs_path: Path | None = None) -> dict[str, object]:
+    """Read user voice preferences (backward-compatible re-export)."""
+    return _load_voice_prefs(prefs_path)
+
+
+def resolve_voice_model_for_gender(default_model: Path, gender: str) -> Path | None:
+    """Select matching Piper ONNX model if present for requested gender."""
+    voice_dir = default_model.parent
+    if gender == "female":
+        if voice_dir.is_dir():
+            for cand in sorted(voice_dir.glob("*.onnx")):
+                low = cand.name.lower()
+                if any(tok in low for tok in ("female", "lessac", "amy", "alba", "cori", "jenny", "kristin", "kathleen", "ljspeech", "libritts")):
+                    return cand
+        return None
+    return default_model if default_model.is_file() else None
+
+
+def clean_for_tts(text: str) -> str:
+    """Strip markdown, code blocks, and raw URLs so TTS speaks naturally."""
+    cleaned = re.sub(r"```[\s\S]*?```", " Code block omitted. ", text)
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    cleaned = re.sub(r"https?://\S+", " link ", cleaned)
+    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"\*([^*]+)\*", r"\1", cleaned)
+    cleaned = re.sub(r"^#{1,6}\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
 
 def split_sentences(text: str) -> list[str]:
-    cleaned = re.sub(r"\s+", " ", text).strip()
+    cleaned = clean_for_tts(text)
     if not cleaned:
         return []
     parts = re.split(r"(?<=[.!?])\s+", cleaned)
     return [p.strip() for p in parts if p.strip()]
+
+
+def _resolve_piper(explicit: str | None) -> str | None:
+    if explicit:
+        return explicit
+    found = shutil.which("piper")
+    if found:
+        return found
+    # Under systemd or minimal PATH, check alongside the active venv python executable.
+    venv_piper = Path(sys.executable).resolve().parent / "piper"
+    if venv_piper.is_file():
+        return str(venv_piper)
+    return None
 
 
 class PiperTTS:
@@ -27,7 +76,7 @@ class PiperTTS:
         piper_bin: str | None = None,
     ) -> None:
         self.voice_model = Path(voice_model)
-        self.piper_bin = piper_bin or shutil.which("piper")
+        self.piper_bin = _resolve_piper(piper_bin)
         self.fallback_bin = shutil.which(fallback_bin)
         self.play_cmd = play_cmd or shutil.which("pw-play") or shutil.which("aplay")
         self._cancel = threading.Event()
@@ -60,18 +109,24 @@ class PiperTTS:
         return spoken
 
     def _speak_sentence(self, sentence: str) -> bool:
-        if self.piper_bin and self.voice_model.is_file() and self.play_cmd:
+        prefs = load_voice_prefs()
+        gender = str(prefs.get("gender", "male"))
+        speaker_target = str(prefs.get("selected_speaker", "")).strip()
+        chosen_model = resolve_voice_model_for_gender(self.voice_model, gender)
+        if self.piper_bin and chosen_model is not None and chosen_model.is_file() and self.play_cmd:
             piper_proc = subprocess.Popen(
-                [self.piper_bin, "--model", str(self.voice_model), "--output-raw"],
+                [self.piper_bin, "--model", str(chosen_model), "--output-raw"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
-            play_args = (
-                [self.play_cmd, "--rate", "22050", "--channels", "1", "--format", "s16", "-"]
-                if Path(self.play_cmd).name == "pw-play"
-                else [self.play_cmd, "-f", "S16_LE", "-r", "22050", "-c", "1", "-"]
-            )
+            if Path(self.play_cmd).name == "pw-play":
+                play_args = [self.play_cmd, "--raw", "--rate", "22050", "--channels", "1", "--format", "s16"]
+                if speaker_target:
+                    play_args.extend(["--target", speaker_target])
+                play_args.append("-")
+            else:
+                play_args = [self.play_cmd, "-f", "S16_LE", "-r", "22050", "-c", "1", "-"]
             play_proc = subprocess.Popen(
                 play_args,
                 stdin=piper_proc.stdout,
@@ -88,20 +143,22 @@ class PiperTTS:
                     piper_proc.stdout.close()
                 play_proc.wait(timeout=30)
                 piper_proc.wait(timeout=5)
-                return play_proc.returncode == 0
+                if play_proc.returncode == 0 and piper_proc.returncode == 0:
+                    return True
             except Exception:
                 play_proc.terminate()
                 piper_proc.terminate()
-                return False
             finally:
                 if piper_proc.poll() is None:
                     piper_proc.terminate()
                 with self._lock:
                     self._active_proc = None
+            # Fall through to espeak-ng fallback if Piper or pw-play failed.
 
         if self.fallback_bin:
+            espeak_voice = "en-gb+f3" if gender == "female" else "en-gb+m3"
             proc = subprocess.Popen(
-                [self.fallback_bin, sentence],
+                [self.fallback_bin, "-v", espeak_voice, "-s", "162", sentence],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )

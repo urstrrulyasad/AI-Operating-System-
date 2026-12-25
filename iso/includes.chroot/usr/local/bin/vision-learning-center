@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Vision Learning Center — unified privacy & continual learning settings UI.
+
+Connects strictly to the local Vision OS daemon (/api/learning/*) on 127.0.0.1.
+Never uploads personal learning data externally and never exposes model names.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import urllib.request
+from pathlib import Path
+
+DAEMON_URL = "http://127.0.0.1:8765"
+
+CSS = b"""
+window { background-color: #0b0c12; color: #f4f4f5; font-family: "Inter", sans-serif; }
+headerbar {
+    background-image: none;
+    background-color: #10121c;
+    color: #f4f4f5;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+headerbar button.titlebutton { color: #f4f4f5; border-radius: 999px; }
+headerbar button.titlebutton.close:hover { background-color: #e11d48; color: #ffffff; }
+.title { font-size: 22px; font-weight: 800; color: #ffffff; }
+.muted { font-size: 12px; color: #a1a1aa; }
+.card {
+    background-color: #131520;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 14px;
+    padding: 14px;
+}
+.metric { font-size: 20px; font-weight: 800; color: #fb7185; }
+button.action {
+    background-image: none;
+    background-color: #1f2233;
+    color: #f4f4f5;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 10px;
+    padding: 7px 14px;
+    font-weight: 600;
+}
+button.accent {
+    background-image: none;
+    background-color: #e11d48;
+    color: #ffffff;
+    border: 1px solid #fb7185;
+    border-radius: 10px;
+    padding: 7px 14px;
+    font-weight: 700;
+}
+"""
+
+
+def api(method: str, path: str, payload: dict | None = None) -> dict:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data else {}
+    req = urllib.request.Request(f"{DAEMON_URL}{path}", data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def main() -> int:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    win = Gtk.Window(title="Vision Learning Center")
+    win.set_default_size(840, 620)
+    win.set_position(Gtk.WindowPosition.CENTER)
+    hb = Gtk.HeaderBar()
+    hb.set_show_close_button(True)
+    hb.set_decoration_layout("close,minimize,maximize:")
+    hb.set_title("Vision Learning Center")
+    hb.set_subtitle("Local Adaptive Memory & Skills")
+    win.set_titlebar(hb)
+    win.connect("destroy", Gtk.main_quit)
+
+    root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    root.set_border_width(20)
+    win.add(root)
+
+    hdr = Gtk.Label(label="Vision Learning Center")
+    hdr.set_halign(Gtk.Align.START)
+    hdr.get_style_context().add_class("title")
+    sub = Gtk.Label(label="Local-only continual learning  •  Private SQLite store  •  Zero cloud uploads")
+    sub.set_halign(Gtk.Align.START)
+    sub.get_style_context().add_class("muted")
+    root.pack_start(hdr, False, False, 0)
+    root.pack_start(sub, False, False, 0)
+
+    metrics_lbl = Gtk.Label(label="Loading learning metrics...")
+    metrics_lbl.set_halign(Gtk.Align.START)
+    metrics_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    metrics_box.get_style_context().add_class("card")
+    metrics_box.pack_start(metrics_lbl, False, False, 0)
+    root.pack_start(metrics_box, False, False, 0)
+
+    skills_store = Gtk.ListStore(str, str, str, str, str)  # id, name, status, ver, runs
+    skills_view = Gtk.TreeView(model=skills_store)
+    for idx, col_title in enumerate(("Skill ID", "Name", "Status", "Ver", "Runs")):
+        col = Gtk.TreeViewColumn(col_title, Gtk.CellRendererText(), text=idx)
+        if idx == 1:
+            col.set_expand(True)
+        skills_view.append_column(col)
+    sw = Gtk.ScrolledWindow()
+    sw.add(skills_view)
+    root.pack_start(sw, True, True, 0)
+
+    status_lbl = Gtk.Label(label="Ready.")
+    status_lbl.set_halign(Gtk.Align.START)
+    status_lbl.get_style_context().add_class("muted")
+    root.pack_start(status_lbl, False, False, 0)
+
+    btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+    def confirm(prompt: str) -> bool:
+        dlg = Gtk.MessageDialog(
+            transient_for=win,
+            flags=0,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.YES_NO,
+            text=prompt,
+        )
+        ans = dlg.run()
+        dlg.destroy()
+        return ans == Gtk.ResponseType.YES
+
+    def refresh(*_args: object) -> None:
+        def worker() -> None:
+            try:
+                m = api("GET", "/api/learning/status")
+                skills = api("GET", "/api/learning/skills").get("skills", [])
+
+                def apply_ok() -> bool:
+                    s = m["settings"]
+                    metrics_lbl.set_text(
+                        f"Learning: {'ENABLED' if s['enabled'] else 'PAUSED'}  |  Retention: {s['retention_days']}d  |  "
+                        f"Interactions: {m['total_interactions']}  |  AI Inference Avoided: {m['llm_avoidance_pct']}%  |  "
+                        f"Avg Latency: {m['avg_latency_ms']} ms  |  Prefs: {m['preferences_count']}  |  "
+                        f"Aliases: {m['active_aliases']}  |  Storage: {m['storage_bytes'] // 1024} KB"
+                    )
+                    skills_store.clear()
+                    for sk in skills:
+                        skills_store.append([sk["skill_id"], sk["name"], sk["approval_status"], str(sk["version"]), str(sk["executions"])])
+                    status_lbl.set_text(f"FTS5 retrieval: {'ON' if m['fts5_enabled'] else 'FALLBACK'}  •  {m['adapter_status']}")
+                    return False
+
+                GLib.idle_add(apply_ok)
+            except Exception:
+                GLib.idle_add(lambda: (status_lbl.set_text("Vision service is currently unavailable. Try again shortly."), False)[1])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def selected_skill_id() -> str | None:
+        model, it = skills_view.get_selection().get_selected()
+        return str(model[it][0]) if it else None
+
+    def skill_action(act: str) -> None:
+        sid = selected_skill_id()
+        if not sid:
+            status_lbl.set_text("Select a skill first.")
+            return
+        if act == "delete" and not confirm(f"Permanently delete learned skill '{sid}'?"):
+            return
+        try:
+            if act == "approve":
+                api("POST", f"/api/learning/skills/{sid}/status", {"status": "approved"})
+            elif act == "disable":
+                api("POST", f"/api/learning/skills/{sid}/status", {"status": "disabled"})
+            elif act == "rollback":
+                api("POST", f"/api/learning/skills/{sid}/rollback")
+            elif act == "delete":
+                api("DELETE", f"/api/learning/skills/{sid}")
+            refresh()
+        except Exception:
+            status_lbl.set_text("Action failed (Vision service unavailable).")
+
+    def toggle_learning(*_args: object) -> None:
+        try:
+            cur = api("GET", "/api/learning/status")["settings"]["enabled"]
+            api("POST", "/api/learning/settings", {"enabled": not cur})
+            refresh()
+        except Exception:
+            status_lbl.set_text("Toggle failed (Vision service unavailable).")
+
+    def export_data(*_args: object) -> None:
+        try:
+            data = api("GET", "/api/learning/export")
+            out = Path.home() / "vision-learning-export.json"
+            out.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            status_lbl.set_text(f"Exported learning data to {out}")
+        except Exception:
+            status_lbl.set_text("Export failed (Vision service unavailable).")
+
+    def wipe_data(*_args: object) -> None:
+        if not confirm("Wipe all optional learning history and preferences? (Security audit log will be preserved.)"):
+            return
+        try:
+            api("POST", "/api/learning/wipe")
+            refresh()
+            status_lbl.set_text("Optional learning history wiped (security audit log preserved).")
+        except Exception:
+            status_lbl.set_text("Wipe failed (Vision service unavailable).")
+
+    for lbl, cb, cls in [
+        ("Pause / Resume", toggle_learning, "action"),
+        ("Approve Skill", lambda *_: skill_action("approve"), "accent"),
+        ("Disable Skill", lambda *_: skill_action("disable"), "action"),
+        ("Rollback", lambda *_: skill_action("rollback"), "action"),
+        ("Delete Skill", lambda *_: skill_action("delete"), "action"),
+        ("Export JSON", export_data, "action"),
+        ("Wipe Data", wipe_data, "action"),
+    ]:
+        b = Gtk.Button(label=lbl)
+        b.get_style_context().add_class(cls)
+        b.connect("clicked", cb)
+        btn_row.pack_start(b, False, False, 0)
+    root.pack_start(btn_row, False, False, 0)
+
+    refresh()
+    win.show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

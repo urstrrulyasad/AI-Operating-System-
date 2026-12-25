@@ -1,0 +1,16 @@
+font=Inter 10
+background-color=#11121ce6
+text-color=#f4f4f5
+border-color=#e11d48aa
+border-size=1
+border-radius=14
+padding=12,16
+margin=16
+width=340
+height=110
+default-timeout=5000
+icons=1
+icon-path=/usr/share/icons/Papirus-Dark
+max-icon-size=40
+anchor=top-right
+layer=overlay

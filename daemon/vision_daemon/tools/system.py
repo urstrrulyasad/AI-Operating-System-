@@ -72,24 +72,38 @@ def _system_stats(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
 
 def _system_volume(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    from ..desktop_env import resolve_desktop_env
+
     action = str(args.get("action", "get")).lower()
     level = args.get("level")
     if os.name == "nt" or shutil.which("wpctl") is None:
         return {"ok": False, "error": "PipeWire (wpctl) is not available on this host."}
+    env, _ = resolve_desktop_env()
+
+    def _wp(cmd: list[str]) -> tuple[int, str, str]:
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=5, check=False)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+
     if action == "get":
-        code, out, err = _run_quiet(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+        code, out, err = _wp(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
         return {"ok": code == 0, "output": out, "error": err or None}
     if action == "mute":
-        code, out, err = _run_quiet(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"])
+        code, out, err = _wp(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"])
         return {"ok": code == 0, "muted": True, "error": err or None}
     if action == "unmute":
-        code, out, err = _run_quiet(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+        code, out, err = _wp(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
         return {"ok": code == 0, "muted": False, "error": err or None}
+    if action == "up":
+        code, out, err = _wp(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "10%+"])
+        return {"ok": code == 0, "action": "up", "error": err or None}
+    if action == "down":
+        code, out, err = _wp(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "10%-"])
+        return {"ok": code == 0, "action": "down", "error": err or None}
     if action == "set" and level is not None:
         pct = max(0, min(100, int(level)))
-        code, out, err = _run_quiet(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct}%"])
+        code, out, err = _wp(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct}%"])
         return {"ok": code == 0, "volume_percent": pct, "error": err or None}
-    return {"ok": False, "error": "Invalid volume action. Use get, set, mute, or unmute."}
+    return {"ok": False, "error": "Invalid volume action. Use get, set, up, down, mute, or unmute."}
 
 
 def _system_brightness(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -170,11 +184,11 @@ def register(reg: ToolRegistry) -> None:
     )
     reg.register(
         "system_volume",
-        "Get or control audio output volume (get, set, mute, unmute).",
+        "Get or control audio output volume (get, set, up, down, mute, unmute).",
         {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["get", "set", "mute", "unmute"]},
+                "action": {"type": "string", "enum": ["get", "set", "up", "down", "mute", "unmute"]},
                 "level": {"type": "integer", "minimum": 0, "maximum": 100},
             },
             "required": ["action"],

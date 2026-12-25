@@ -139,10 +139,16 @@ chown -R root:root /usr/share/vision
 find /usr/share/vision -type d -exec chmod 0555 {} +
 find /usr/share/vision -type f -exec chmod 0444 {} +
 
+# Pre-register Flathub remote for easy GUI/CLI Linux app installation when online (strict TLS/GPG)
+if command -v flatpak >/dev/null 2>&1; then
+  flatpak remote-add --if-not-exists --system flathub https://dl.flathub.org/repo/flathub.flatpakrepo || \
+    echo "[vision-setup] WARNING: could not pre-register Flathub remote during build (can be added later online)."
+fi
+
 # Verify sealed manifest immediately inside build chroot
 /opt/vision/venv/bin/vision-verify
 
-# Auto-login tty1 -> labwc Wayland session
+# Auto-login tty1 -> animated Wayfire macOS-inspired desktop session
 mkdir -p /etc/systemd/system/getty@tty1.service.d
 cat > /etc/systemd/system/getty@tty1.service.d/autologin.conf <<'AUTO'
 [Service]
@@ -152,15 +158,115 @@ AUTO
 
 cat > /home/vision/.bash_profile <<'PROF'
 if [ -z "${WAYLAND_DISPLAY:-}" ] && [ "$(tty)" = "/dev/tty1" ]; then
-  exec labwc
+  exec wayfire
 fi
 PROF
-chown vision:vision /home/vision/.bash_profile
 
-# Enable Vision systemd units
-systemctl enable NetworkManager vision-verify vision-llm vision-daemon vision-voice
+# Copy Vision OS Wayfire/Waybar/Dock/Spotlight/GTK defaults into live user home
+cp -rf /etc/skel/. /home/vision/
+mkdir -p /home/vision/Pictures /home/vision/Desktop
+cp -f /usr/share/applications/install-vision-os.desktop /home/vision/Desktop/
+chmod 0755 /home/vision/Desktop/install-vision-os.desktop
+chown -R vision:vision /home/vision
+[ -f /etc/xdg/labwc/autostart ] && chmod 0755 /etc/xdg/labwc/autostart
+chmod 0755 /usr/local/lib/vision/launch-hud.sh /usr/local/lib/vision/post-install.sh /usr/local/lib/vision/auto-driver-setup.sh /usr/local/lib/vision/install-app-with-retry.sh /usr/local/bin/vision-installer /usr/local/bin/vision-welcome /usr/local/bin/vision-toggle-motion /usr/local/bin/vision-control-center /usr/local/bin/vision-store /usr/local/bin/vision-app-diag /usr/local/bin/vision-learning-center
+
+# Install Sublime Text as default text editor (official GPG-signed APT repo, TLS verified; mousepad stays fallback)
+if curl -fsSL --max-time 15 https://download.sublimetext.com/sublimehq-pub.gpg -o /tmp/sublimehq-pub.gpg 2>/dev/null; then
+  mkdir -p /etc/apt/keyrings
+  if grep -q "BEGIN PGP PUBLIC KEY BLOCK" /tmp/sublimehq-pub.gpg 2>/dev/null; then
+    mv /tmp/sublimehq-pub.gpg /etc/apt/keyrings/sublimehq-pub.asc
+    chmod 0644 /etc/apt/keyrings/sublimehq-pub.asc
+    KEY_PATH="/etc/apt/keyrings/sublimehq-pub.asc"
+  else
+    mv /tmp/sublimehq-pub.gpg /etc/apt/keyrings/sublimehq-pub.gpg
+    chmod 0644 /etc/apt/keyrings/sublimehq-pub.gpg
+    KEY_PATH="/etc/apt/keyrings/sublimehq-pub.gpg"
+  fi
+  echo "deb [signed-by=${KEY_PATH}] https://download.sublimetext.com/ apt/stable/" > /etc/apt/sources.list.d/sublime-text.list
+  if apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends sublime-text; then
+    mkdir -p /etc/xdg
+    cat > /etc/xdg/mimeapps.list <<'MIME'
+[Default Applications]
+text/plain=sublime_text.desktop;org.xfce.mousepad.desktop;
+text/x-python=sublime_text.desktop;org.xfce.mousepad.desktop;
+text/markdown=sublime_text.desktop;org.xfce.mousepad.desktop;
+application/json=sublime_text.desktop;org.xfce.mousepad.desktop;
+MIME
+    echo "[vision-setup] Sublime Text installed and set as default text editor."
+  else
+    rm -f /etc/apt/sources.list.d/sublime-text.list "${KEY_PATH}"
+    echo "[vision-setup] WARNING: Sublime Text install failed; keeping Mousepad as default fallback."
+  fi
+else
+  rm -f /tmp/sublimehq-pub.gpg
+  echo "[vision-setup] WARNING: Sublime HQ unreachable during build; keeping Mousepad as default fallback."
+fi
+
+# Overlay Vision OS Calamares branding & modules AFTER calamares-settings-debian installs
+if [ -d /opt/vision-calamares ]; then
+  mkdir -p /etc/calamares/branding/vision /etc/calamares/modules
+  cp -rf /opt/vision-calamares/. /etc/calamares/
+  rm -rf /opt/vision-calamares
+fi
+# Hide Debian's default live installer icon & unused Thunar Bulk Rename launcher
+rm -f /etc/xdg/autostart/calamares-desktop-icon.desktop /usr/share/applications/calamares-install-debian.desktop /usr/share/applications/thunar-bulk-rename.desktop
+
+# Enable Vision systemd units & macOS-style OOM desktop protection
+# Unified user voice service runs under the active desktop user (Live USB, installed user & new accounts).
+systemctl enable NetworkManager earlyoom vision-verify vision-llm vision-daemon
+systemctl disable vision-voice >/dev/null 2>&1 || true
+mkdir -p /etc/systemd/user/default.target.wants
+if [ -f /etc/systemd/user/vision-voice.service ]; then
+  ln -sf /etc/systemd/user/vision-voice.service /etc/systemd/user/default.target.wants/vision-voice.service
+fi
+
+# Brand OS identity (preserve VERSION_CODENAME=trixie & ID_LIKE=debian for apt compatibility)
+cat > /etc/os-release <<'OSREL'
+PRETTY_NAME="Vision OS 0.1 — Built by Ansar Shaikh"
+NAME="Vision OS"
+VERSION_ID="13"
+VERSION="0.1 (Trixie Core)"
+VERSION_CODENAME=trixie
+DEBIAN_VERSION_FULL=13
+ID=vision
+ID_LIKE=debian
+HOME_URL="https://github.com/urstrrulyasad/AI-Operating-System-"
+SUPPORT_URL="https://github.com/urstrrulyasad/AI-Operating-System-/issues"
+BUG_REPORT_URL="https://github.com/urstrrulyasad/AI-Operating-System-/issues"
+BUILD_BY="Ansar Shaikh"
+OSREL
+cp /etc/os-release /usr/lib/os-release
+
+cat > /etc/issue <<'ISSUE'
+Vision OS 0.1 — Intelligence. Built In. (Built by Ansar Shaikh) \n \l
+
+ISSUE
+cp /etc/issue /etc/issue.net
+
+cat > /etc/motd <<'MOTD'
+===============================================================
+  Vision OS 0.1 — Intelligence. Built In.
+  Built by: Ansar Shaikh
+  Linux 6.12 LTS • Offline AI (CPU-Only) • Flatpak & AppImage
+===============================================================
+MOTD
 HOOK
 chmod 0755 config/hooks/live/0100-vision-setup.hook.chroot
+
+# Stage Vision OS bootloader branding (GRUB UEFI + ISOLINUX BIOS splash, menu & auto-boot)
+mkdir -p config/vision-boot config/hooks/live
+cp "${REPO_ROOT}/iso/boot/splash-grub.png" "${REPO_ROOT}/iso/boot/splash-isolinux.png" \
+   "${REPO_ROOT}/iso/boot/grub-theme.txt" "${REPO_ROOT}/iso/boot/apply-branding.sh" \
+   config/vision-boot/
+chmod 0755 config/vision-boot/apply-branding.sh
+cat > config/hooks/live/0900-vision-branding.hook.binary <<'BHOOK'
+#!/bin/sh
+set -e
+# live-build executes binary hooks with cwd=binary/
+bash ../config/vision-boot/apply-branding.sh . ../config/vision-boot
+BHOOK
+chmod 0755 config/hooks/live/0900-vision-branding.hook.binary
 
 echo "[build-iso] Step 5/6: Building Debian 13 live ISO..."
 lb build

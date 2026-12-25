@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+set -u
+
+# Vision OS — Unified Voice & Audio Diagnostics (Live USB & Installed OS)
+# Safe, read-only & non-destructive. Redacts sensitive values automatically.
+# Usage: vision-voice-diag [--test-mic] [--test-tts] [--export <file>]
+
+TEST_MIC=0
+TEST_TTS=0
+EXPORT_FILE=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --test-mic) TEST_MIC=1; shift ;;
+    --test-tts) TEST_TTS=1; shift ;;
+    --export) EXPORT_FILE="${2:-/tmp/vision-voice-diag.txt}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+run_report() {
+  echo "=== Vision OS Voice Diagnostics ==="
+  echo "Timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "Mode: $( [[ -e /run/live/medium ]] && echo 'LIVE_USB' || echo 'INSTALLED_OS' )"
+  echo "User: $(id -un) (groups: $(id -Gn))"
+  echo "XDG_RUNTIME_DIR: ${XDG_RUNTIME_DIR:-UNSET}"
+  echo "DBUS_SESSION_BUS_ADDRESS: $( [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && echo 'SET' || echo 'UNSET' )"
+  echo "PipeWire socket: $( [[ -S "${XDG_RUNTIME_DIR:-/nonexistent}/pipewire-0" ]] && echo 'OK' || echo 'MISSING' )"
+
+  echo ""
+  echo "--- Services ---"
+  echo "vision-verify: $(systemctl is-active vision-verify 2>/dev/null || echo 'unknown')"
+  echo "vision-llm: $(systemctl is-active vision-llm 2>/dev/null || echo 'unknown')"
+  echo "vision-daemon: $(systemctl is-active vision-daemon 2>/dev/null || echo 'unknown')"
+  echo "pipewire (user): $(systemctl --user is-active pipewire 2>/dev/null || echo 'unknown')"
+  echo "wireplumber (user): $(systemctl --user is-active wireplumber 2>/dev/null || echo 'unknown')"
+  echo "pipewire-pulse (user): $(systemctl --user is-active pipewire-pulse 2>/dev/null || echo 'unknown')"
+  echo "vision-voice (user): $(systemctl --user is-active vision-voice 2>/dev/null || echo 'unknown')"
+  echo "vision-voice PIDs: $(pgrep -af vision-voice 2>/dev/null || echo 'NONE')"
+
+  echo ""
+  echo "--- Audio Hardware & Firmware ---"
+  lspci 2>/dev/null | grep -iE 'audio|sound|multimedia' || echo "(no PCI audio lines)"
+  arecord -l 2>/dev/null || echo "(arecord -l unavailable)"
+  echo "Default source: $(wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>&1 || true)"
+  echo "Default sink: $(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>&1 || true)"
+
+  echo ""
+  echo "--- Models & Binaries ---"
+  for f in \
+    /opt/vision/venv/bin/vision-voice \
+    /opt/vision/venv/bin/piper \
+    /usr/local/bin/whisper-cli \
+    /usr/bin/espeak-ng \
+    /usr/bin/pw-record \
+    /usr/bin/pw-play \
+    /usr/share/vision/voice/ggml-tiny.en.bin \
+    /usr/share/vision/voice/en_GB-alan-medium.onnx; do
+    [[ -e "$f" ]] && echo "OK: $f" || echo "MISSING: $f"
+  done
+
+  echo ""
+  echo "--- Vision Core API ---"
+  curl -fsS --max-time 2 http://127.0.0.1:8765/api/verify 2>&1 || echo "DAEMON_UNREACHABLE"
+  echo ""
+
+  echo "--- Live Voice Status JSON ---"
+  STATUS_FILE="${XDG_RUNTIME_DIR:-/tmp}/vision-voice-status.json"
+  [[ -f "$STATUS_FILE" ]] && cat "$STATUS_FILE" || echo "(no runtime status file yet)"
+
+  echo ""
+  echo "--- Recent Voice Log (redacted, last 25 lines) ---"
+  LOG_FILE="${HOME}/.cache/vision-voice.log"
+  if [[ -f "$LOG_FILE" ]]; then
+    tail -n 25 "$LOG_FILE" | sed -E 's/(password|passwd|secret|token|api[_-]?key)[=:][^ ]+/\1=[REDACTED]/Ig'
+  else
+    echo "(no log file yet)"
+  fi
+
+  if [[ "$TEST_MIC" -eq 1 ]]; then
+    echo ""
+    echo "--- Active Mic Test (3 seconds raw PCM16 -> Whisper) ---"
+    TMP_RAW="$(mktemp /tmp/vdiag_XXXXXX.raw)"
+    TMP_WAV="$(mktemp /tmp/vdiag_XXXXXX.wav)"
+    timeout 3 pw-record --raw --rate 16000 --channels 1 --format s16 - > "$TMP_RAW" 2>/dev/null || true
+    python3 - "$TMP_RAW" "$TMP_WAV" <<'PY'
+import math, struct, subprocess, sys, wave
+raw_p, wav_p = sys.argv[1], sys.argv[2]
+data = open(raw_p, "rb").read()
+data = data[: (len(data) // 2) * 2]
+cnt = len(data) // 2
+samples = struct.unpack(f"<{cnt}h", data) if cnt else ()
+rms = (math.sqrt(sum(s * s for s in samples) / cnt) / 32768.0) if cnt else 0.0
+print(f"Captured bytes={len(data)} frames={cnt} rms={rms:.5f}")
+if cnt:
+    with wave.open(wav_p, "wb") as wf:
+        wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(16000); wf.writeframes(data)
+    p = subprocess.run(
+        ["/usr/local/bin/whisper-cli", "-m", "/usr/share/vision/voice/ggml-tiny.en.bin", "-f", wav_p, "--no-timestamps", "-nt"],
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    print(f"Whisper rc={p.returncode} text={p.stdout.strip()!r}")
+PY
+    rm -f "$TMP_RAW" "$TMP_WAV"
+  fi
+
+  if [[ "$TEST_TTS" -eq 1 ]]; then
+    echo ""
+    echo "--- Active Speaker Test (Piper --raw + pw-play --raw) ---"
+    if echo "Vision audio test successful." | /opt/vision/venv/bin/piper --model /usr/share/vision/voice/en_GB-alan-medium.onnx --output-raw 2>/dev/null | pw-play --raw --rate 22050 --channels 1 --format s16 - 2>/dev/null; then
+      echo "Piper + pw-play --raw: OK"
+    elif espeak-ng "Vision fallback audio test successful." 2>/dev/null; then
+      echo "Piper failed; espeak-ng fallback: OK"
+    else
+      echo "TTS PLAYBACK FAILED"
+    fi
+  fi
+}
+
+if [[ -n "$EXPORT_FILE" ]]; then
+  run_report > "$EXPORT_FILE" 2>&1
+  chmod 0600 "$EXPORT_FILE" 2>/dev/null || true
+  echo "Saved redacted diagnostic report to: $EXPORT_FILE"
+else
+  run_report
+fi

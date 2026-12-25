@@ -1,24 +1,39 @@
 #!/bin/sh
-# Vision OS Wayland (labwc) autostart — launches fullscreen HUD kiosk
-pipewire &
-wireplumber &
+# Vision OS Wayland (labwc) autostart — session env, app portals, polkit & HUD kiosk
+
+# Export Wayland/X11 session environment for Flatpak, AppImage, Qt, GTK & Electron apps
+export XDG_CURRENT_DESKTOP=labwc
+export XDG_SESSION_TYPE=wayland
+export QT_QPA_PLATFORM="wayland;xcb"
+export GDK_BACKEND="wayland,x11"
+export MOZ_ENABLE_WAYLAND=1
+export ELECTRON_OZONE_PLATFORM_HINT=auto
+
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+  dbus-update-activation-environment --systemd \
+    WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
+    QT_QPA_PLATFORM GDK_BACKEND MOZ_ENABLE_WAYLAND ELECTRON_OZONE_PLATFORM_HINT 2>/dev/null || \
+  dbus-update-activation-environment \
+    WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
+    QT_QPA_PLATFORM GDK_BACKEND MOZ_ENABLE_WAYLAND ELECTRON_OZONE_PLATFORM_HINT 2>/dev/null || true
+fi
+
+# Audio stack (use systemd user services to avoid duplicate competing PipeWire/WirePlumber instances)
+systemctl --user start pipewire.socket pipewire-pulse.socket pipewire wireplumber 2>/dev/null || (
+  pipewire &
+  sleep 1
+  pipewire-pulse &
+  wireplumber &
+)
+
+# Polkit authentication agent so GUI apps can prompt for admin privileges
+if command -v lxpolkit >/dev/null 2>&1; then
+  lxpolkit &
+fi
+
 sleep 1
 
-# Wait briefly for vision-daemon before opening kiosk window
-for i in $(seq 1 20); do
-  if curl -fsS http://127.0.0.1:8765/api/verify >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.5
-done
-
-chromium \
-  --app=http://127.0.0.1:8765 \
-  --start-fullscreen \
-  --no-first-run \
-  --no-proxy-server \
-  --disable-infobars \
-  --disable-session-crashed-bubble \
-  --disable-gpu-sandbox \
-  --ozone-platform-hint=auto \
-  --user-data-dir=/home/vision/.config/vision-hud &
+# Launch Vision OS AI HUD (GPU auto-detect, no keyring popup, no unsafe sandbox flag)
+if [ -x /usr/local/lib/vision/launch-hud.sh ]; then
+  /usr/local/lib/vision/launch-hud.sh --start-fullscreen &
+fi

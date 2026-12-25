@@ -1,0 +1,23 @@
+[Unit]
+Description=Vision OS Offline Voice Assistant (Unified Desktop User Service)
+After=pipewire.service wireplumber.service pipewire-pulse.service
+Wants=pipewire.service wireplumber.service pipewire-pulse.service
+StartLimitIntervalSec=120
+StartLimitBurst=6
+
+[Service]
+Type=simple
+Environment=PATH=/opt/vision/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=VISION_CONFIG_PATH=/usr/share/vision/model.toml
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/vision/venv/bin/vision-voice
+Restart=on-failure
+RestartSec=3
+MemoryMax=512M
+TasksMax=48
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

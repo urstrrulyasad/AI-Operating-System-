@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Vision Store — secure graphical APT & Flatpak software center for Vision OS.
+
+Security guarantees:
+- Strict regex validation on APT package names and Flatpak reverse-DNS app IDs.
+- All subprocess calls use argv lists with shell=False (zero shell injection).
+- Privileged APT install/remove ALWAYS requires authenticated user approval via pkexec.
+- Graceful offline handling when network is disconnected.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import sys
+import threading
+
+APT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.\-]{1,63}$")
+FLATPAK_ID_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_\-]+){2,}$")
+
+CSS = b"""
+window { background-color: #0b0c12; color: #f4f4f5; font-family: "Inter", sans-serif; }
+headerbar {
+    background-image: none;
+    background-color: #10121c;
+    color: #f4f4f5;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+headerbar button.titlebutton { color: #f4f4f5; border-radius: 999px; }
+headerbar button.titlebutton.close:hover { background-color: #e11d48; color: #ffffff; }
+.title { font-size: 22px; font-weight: 800; color: #ffffff; }
+.muted { font-size: 12px; color: #a1a1aa; }
+entry {
+    background-color: #141622;
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 10px;
+    padding: 8px 12px;
+}
+button.primary {
+    background-image: none;
+    background-color: #e11d48;
+    color: #ffffff;
+    border: 1px solid #fb7185;
+    border-radius: 10px;
+    padding: 7px 14px;
+    font-weight: 700;
+}
+button.secondary {
+    background-image: none;
+    background-color: #1f2233;
+    color: #f4f4f5;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 10px;
+    padding: 7px 14px;
+}
+"""
+
+
+def validate_apt_name(name: str) -> bool:
+    return bool(APT_NAME_RE.fullmatch(name.strip()))
+
+
+def validate_flatpak_id(app_id: str) -> bool:
+    return bool(FLATPAK_ID_RE.fullmatch(app_id.strip()))
+
+
+def main() -> int:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    win = Gtk.Window(title="Vision Store")
+    win.set_default_size(820, 560)
+    win.set_position(Gtk.WindowPosition.CENTER)
+    hb = Gtk.HeaderBar()
+    hb.set_show_close_button(True)
+    hb.set_decoration_layout("close,minimize,maximize:")
+    hb.set_title("Vision Store")
+    hb.set_subtitle("APT & Flathub Software Center")
+    win.set_titlebar(hb)
+    win.connect("destroy", Gtk.main_quit)
+
+    root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    root.set_border_width(20)
+    win.add(root)
+
+    hdr = Gtk.Label(label="Vision Store")
+    hdr.set_halign(Gtk.Align.START)
+    hdr.get_style_context().add_class("title")
+    sub = Gtk.Label(label="Secure APT & Flathub software center  •  All system installs require authentication")
+    sub.set_halign(Gtk.Align.START)
+    sub.get_style_context().add_class("muted")
+    root.pack_start(hdr, False, False, 0)
+    root.pack_start(sub, False, False, 0)
+
+    bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    source_combo = Gtk.ComboBoxText()
+    source_combo.append("flatpak", "Flathub (Flatpak)")
+    source_combo.append("apt", "Debian (APT)")
+    source_combo.set_active(0)
+    search_entry = Gtk.Entry()
+    search_entry.set_placeholder_text("Search Linux apps (e.g., firefox, gimp, obs, libreoffice)...")
+    search_btn = Gtk.Button(label="Search")
+    search_btn.get_style_context().add_class("primary")
+    bar.pack_start(source_combo, False, False, 0)
+    bar.pack_start(search_entry, True, True, 0)
+    bar.pack_start(search_btn, False, False, 0)
+    root.pack_start(bar, False, False, 0)
+
+    store = Gtk.ListStore(str, str, str)  # id/name, description, source
+    tree = Gtk.TreeView(model=store)
+    for idx, title in enumerate(("Package / App ID", "Description", "Source")):
+        col = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=idx)
+        col.set_resizable(True)
+        if idx == 1:
+            col.set_expand(True)
+        tree.append_column(col)
+
+    sw = Gtk.ScrolledWindow()
+    sw.add(tree)
+    root.pack_start(sw, True, True, 0)
+
+    foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    status = Gtk.Label(label="Ready. Connect to the internet to browse Flathub or install APT packages.")
+    status.set_halign(Gtk.Align.START)
+    status.get_style_context().add_class("muted")
+    install_btn = Gtk.Button(label="Install Selected")
+    install_btn.get_style_context().add_class("primary")
+    remove_btn = Gtk.Button(label="Remove Selected")
+    remove_btn.get_style_context().add_class("secondary")
+    foot.pack_start(status, True, True, 0)
+    foot.pack_start(remove_btn, False, False, 0)
+    foot.pack_start(install_btn, False, False, 0)
+    root.pack_start(foot, False, False, 0)
+
+    def do_search(*_args: object) -> None:
+        q = search_entry.get_text().strip()
+        src = source_combo.get_active_id() or "flatpak"
+        if not q:
+            return
+        store.clear()
+        status.set_text(f"Searching {src} for '{q}'...")
+
+        def worker() -> None:
+            rows: list[tuple[str, str, str]] = []
+            err = ""
+            try:
+                if src == "apt":
+                    if not shutil.which("apt-cache"):
+                        err = "apt-cache unavailable."
+                    else:
+                        p = subprocess.run(["apt-cache", "search", "--", q], capture_output=True, text=True, timeout=15, check=False)
+                        for ln in p.stdout.splitlines()[:60]:
+                            if " - " in ln:
+                                pkg, desc = ln.split(" - ", 1)
+                                if validate_apt_name(pkg):
+                                    rows.append((pkg.strip(), desc.strip(), "apt"))
+                else:
+                    if not shutil.which("flatpak"):
+                        err = "flatpak unavailable."
+                    else:
+                        p = subprocess.run(["flatpak", "search", "--columns=application,description", q], capture_output=True, text=True, timeout=20, check=False)
+                        if p.returncode != 0:
+                            err = "Offline or Flathub unreachable."
+                        for ln in p.stdout.splitlines()[:60]:
+                            parts = ln.split("\t", 1)
+                            if len(parts) == 2 and validate_flatpak_id(parts[0]):
+                                rows.append((parts[0].strip(), parts[1].strip(), "flatpak"))
+            except subprocess.TimeoutExpired:
+                err = "Search timed out (check internet connection)."
+            except Exception as exc:
+                err = f"Search error: {exc}"
+
+            def update() -> bool:
+                for r in rows:
+                    store.append(list(r))
+                status.set_text(err if err else f"Found {len(rows)} result(s).")
+                return False
+
+            GLib.idle_add(update)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def run_pkg_action(action: str) -> None:
+        sel = tree.get_selection()
+        model, it = sel.get_selected()
+        if not it:
+            status.set_text("Select an application first.")
+            return
+        pkg, _desc, src = model[it][0], model[it][1], model[it][2]
+        if src == "apt":
+            if not validate_apt_name(pkg):
+                status.set_text("Rejected invalid APT package name.")
+                return
+            cmd = ["pkexec", "apt-get", action, "-y", "--", pkg]
+        else:
+            if not validate_flatpak_id(pkg):
+                status.set_text("Rejected invalid Flatpak app ID.")
+                return
+            cmd = ["flatpak", action, "--noninteractive", "-y", "flathub", pkg] if action == "install" else ["flatpak", "uninstall", "--noninteractive", "-y", pkg]
+
+        status.set_text(f"Running {action} for {pkg}...")
+
+        def worker() -> None:
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
+                msg = f"{action.title()} succeeded: {pkg}" if p.returncode == 0 else f"{action.title()} failed (offline or cancelled): {(p.stderr or p.stdout).strip()[:120]}"
+            except Exception as exc:
+                msg = f"{action.title()} error: {exc}"
+            GLib.idle_add(lambda: (status.set_text(msg), False)[1])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    search_btn.connect("clicked", do_search)
+    search_entry.connect("activate", do_search)
+    install_btn.connect("clicked", lambda *_: run_pkg_action("install"))
+    remove_btn.connect("clicked", lambda *_: run_pkg_action("remove"))
+
+    win.show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

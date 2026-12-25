@@ -4,14 +4,15 @@
 
 :root,
 [data-theme='vision-crimson'] {
-  --vision-bg: #08090d;
-  --vision-panel: rgba(16, 18, 26, 0.78);
-  --vision-border: rgba(255, 46, 67, 0.24);
-  --vision-accent: #ff2e43;
-  --vision-accent-soft: rgba(255, 46, 67, 0.16);
-  --vision-glow: 0 0 28px rgba(255, 46, 67, 0.42);
-  --vision-text: #f3f5fa;
-  --vision-muted: #8e96aa;
+  --vision-bg: #05060a;
+  --vision-panel: rgba(14, 16, 24, 0.82);
+  --vision-border: rgba(255, 31, 61, 0.34);
+  --vision-steel: rgba(203, 213, 225, 0.24);
+  --vision-accent: #ff1f3d;
+  --vision-accent-soft: rgba(255, 31, 61, 0.18);
+  --vision-glow: 0 0 32px rgba(255, 31, 61, 0.52);
+  --vision-text: #eef1f6;
+  --vision-muted: #94a3b8;
 }
 
 [data-theme='jarvis-cyan'] {
@@ -91,9 +92,55 @@ body {
   transform-origin: center;
 }
 
+.orb-spin-rev-fast {
+  animation: spinReverse 3.2s linear infinite;
+  transform-origin: center;
+}
+
+@keyframes jarvisWave {
+  0%,
+  100% {
+    transform: scaleY(0.42);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scaleY(1.28);
+    opacity: 1;
+  }
+}
+
+.jarvis-bar-active {
+  animation: jarvisWave 0.9s ease-in-out infinite;
+  transform-origin: center;
+}
+
 .orb-pulse {
   animation: pulseOrb 2s ease-in-out infinite;
   transform-origin: center;
+}
+
+/* Reduced-motion & accessibility modes */
+[data-reduced-motion='true'] *,
+[data-reduced-motion='true'] *::before,
+[data-reduced-motion='true'] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orb-spin,
+  .orb-spin-fast,
+  .orb-spin-rev,
+  .orb-spin-rev-fast,
+  .orb-pulse,
+  .jarvis-bar-active {
+    animation: none !important;
+  }
+}
+
+.a11y-high-contrast button {
+  border-color: rgba(255, 255, 255, 0.55) !important;
 }
 
 /* Custom sleek scrollbar */

@@ -12,6 +12,7 @@ User=vision
 Group=vision
 Environment=VISION_CONFIG_PATH=/usr/share/vision/model.toml
 Environment=VISION_DATA_DIR=/var/lib/vision
+Environment=VISION_SERVICE_MODE=1
 ExecStart=/opt/vision/venv/bin/vision-daemon
 Restart=always
 RestartSec=2

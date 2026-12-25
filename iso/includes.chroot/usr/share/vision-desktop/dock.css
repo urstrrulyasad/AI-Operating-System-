@@ -1,0 +1,20 @@
+window.wf-dock {
+  background: rgba(11, 13, 20, 0.80);
+  border: 1px solid rgba(203, 213, 225, 0.24);
+  border-radius: 20px;
+  padding: 6px 12px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65), 0 0 18px rgba(255, 31, 61, 0.16);
+}
+
+button {
+  background: transparent;
+  border: none;
+  border-radius: 14px;
+  padding: 6px;
+  margin: 0 3px;
+  transition: background 180ms ease, transform 180ms ease;
+}
+
+button:hover {
+  background: rgba(255, 255, 255, 0.14);
+}

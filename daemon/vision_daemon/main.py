@@ -31,6 +31,7 @@ from . import __version__
 from .agent import VisionAgent
 from .config import VisionConfig, load_config
 from .integrity import IntegrityReport, verify_manifest
+from .learning import LearningEngine
 from .llm_client import LlamaServerClient
 from .memory import VisionMemory
 from .pty_bridge import handle_terminal_ws
@@ -62,6 +63,16 @@ class VoiceEventRequest(BaseModel):
     state: str = Field(..., max_length=32)
     transcript: str | None = Field(default=None, max_length=2000)
     message: str | None = Field(default=None, max_length=500)
+
+
+class LearningSettingsRequest(BaseModel):
+    enabled: bool | None = None
+    retention_days: int | None = Field(default=None, ge=1, le=365)
+    idle_learning: bool | None = None
+
+
+class SkillStatusRequest(BaseModel):
+    status: str = Field(..., pattern=r"^(approved|disabled|rejected)$")
 
 
 class ConnectionManager:
@@ -123,6 +134,7 @@ def create_app(
     memory = VisionMemory(cfg.data_dir / "vision.db")
     safety = SafetyGate(cfg.policy.file, confirm_timeout_seconds=cfg.policy.confirm_timeout_seconds)
     registry = build_default_registry()
+    learning = LearningEngine(cfg.data_dir / "learning.sqlite", registry, safety)
     llm = llm_client or LlamaServerClient(cfg)
     ws_manager = ConnectionManager()
     voice_status: dict[str, Any] = {
@@ -136,8 +148,13 @@ def create_app(
     async def _on_reminder(rem: dict[str, Any]) -> None:
         await ws_manager.broadcast({"type": "reminder", "reminder": rem})
 
-    scheduler = VisionScheduler(memory, _on_reminder)
-    agent = VisionAgent(cfg, llm, registry, safety, memory, integrity, ws_manager.broadcast)
+    async def _on_idle_learning() -> None:
+        if learning.get_settings().get("idle_learning"):
+            learning.prune_expired()
+            learning.discover_skill_candidates(min_repeats=2)
+
+    scheduler = VisionScheduler(memory, _on_reminder, on_idle_learning=_on_idle_learning)
+    agent = VisionAgent(cfg, llm, registry, safety, memory, integrity, ws_manager.broadcast, learning=learning)
 
     async def _telemetry_loop() -> None:
         while True:
@@ -324,6 +341,71 @@ def create_app(
     async def api_cancel() -> dict[str, Any]:
         agent.cancel()
         return {"ok": True}
+
+    # --- Adaptive Learning Center API (strictly separated from audit_log & sealed pack) ---
+    @app.get("/api/learning/status")
+    async def api_learning_status() -> dict[str, Any]:
+        return learning.get_metrics()
+
+    @app.post("/api/learning/settings")
+    async def api_learning_settings(body: LearningSettingsRequest) -> dict[str, Any]:
+        updated = learning.update_settings(
+            enabled=body.enabled,
+            retention_days=body.retention_days,
+            idle_learning=body.idle_learning,
+        )
+        return {"ok": True, "settings": updated}
+
+    @app.get("/api/learning/preferences")
+    async def api_learning_preferences(q: str = "") -> dict[str, Any]:
+        return {"preferences": learning.search_preferences(q)}
+
+    @app.delete("/api/learning/preferences/{key}")
+    async def api_learning_delete_preference(key: str) -> dict[str, Any]:
+        return {"ok": learning.delete_preference(key) > 0}
+
+    @app.get("/api/learning/skills")
+    async def api_learning_skills() -> dict[str, Any]:
+        return {"skills": learning.list_skills()}
+
+    @app.post("/api/learning/skills/{skill_id}/status")
+    async def api_learning_skill_status(skill_id: str, body: SkillStatusRequest) -> dict[str, Any]:
+        ok = learning.set_skill_status(skill_id, body.status)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Skill not found or integrity verification failed.")
+        memory.record_audit("learning_skill_status", {"skill_id": skill_id, "status": body.status}, decision=body.status)
+        return {"ok": True}
+
+    @app.post("/api/learning/skills/{skill_id}/rollback")
+    async def api_learning_skill_rollback(skill_id: str) -> dict[str, Any]:
+        if not learning.rollback_skill(skill_id):
+            raise HTTPException(status_code=404, detail="Skill not found.")
+        return {"ok": True}
+
+    @app.delete("/api/learning/skills/{skill_id}")
+    async def api_learning_skill_delete(skill_id: str) -> dict[str, Any]:
+        if not learning.delete_skill(skill_id):
+            raise HTTPException(status_code=404, detail="Skill not found.")
+        return {"ok": True}
+
+    @app.post("/api/learning/discover")
+    async def api_learning_discover() -> dict[str, Any]:
+        return {"created": learning.discover_skill_candidates(min_repeats=2)}
+
+    @app.get("/api/learning/export")
+    async def api_learning_export() -> dict[str, Any]:
+        return learning.export_user_data()
+
+    @app.post("/api/learning/wipe")
+    async def api_learning_wipe() -> dict[str, Any]:
+        counts = learning.wipe_user_data()
+        memory.record_audit("learning_wiped", counts, decision="user_requested")
+        return {"ok": True, "deleted": counts}
+
+    @app.get("/api/agents")
+    async def api_agents() -> dict[str, Any]:
+        agents_list = [a.to_dict() for a in agent.specialists.refresh()]
+        return {"count": len(agents_list), "agents": agents_list}
 
     @app.post("/api/voice/event")
     async def api_voice_event(body: VoiceEventRequest) -> dict[str, Any]:

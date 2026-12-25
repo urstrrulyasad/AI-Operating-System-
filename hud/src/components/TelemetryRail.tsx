@@ -37,7 +37,7 @@ const Meter: React.FC<{ label: string; value: number; detail: string; icon: Reac
 
 export const TelemetryRail: React.FC<Props> = ({
   stats,
-  modelId,
+  modelId: _modelId,
   llmOnline,
   tokensPerSec,
   integrity,
@@ -50,10 +50,10 @@ export const TelemetryRail: React.FC<Props> = ({
 
   return (
     <aside className="w-64 shrink-0 flex flex-col gap-3">
-      {/* Sealed Model Pack Status (NO swap controls by design) */}
+      {/* Sealed Engine Status (no model names or swap controls by design) */}
       <div className="hud-panel rounded-2xl p-3.5 space-y-2">
         <div className="flex items-center justify-between">
-          <span className="text-[10px] font-mono tracking-[0.2em] text-slate-400 uppercase">Sealed LLM Pack</span>
+          <span className="text-[10px] font-mono tracking-[0.2em] text-slate-400 uppercase">Vision Core</span>
           <span
             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono ${
               checking
@@ -67,15 +67,15 @@ export const TelemetryRail: React.FC<Props> = ({
             {checking ? 'CHECKING...' : verified ? 'LOCKED · VERIFIED' : 'INTEGRITY ALERT'}
           </span>
         </div>
-        <div className="text-xs font-mono text-white truncate" title={modelId}>
-          {modelId}
+        <div className="text-xs font-mono text-white truncate">
+          Local AI Engine
         </div>
         <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
-          <span>sha256: {integrity?.model_sha256_short || '...'}</span>
+          <span>Sealed · Read-Only</span>
           <span className={llmOnline ? 'text-emerald-400' : 'text-amber-400'}>{llmOnline ? 'ONLINE' : 'STANDBY'}</span>
         </div>
         <div className="text-[10px] font-mono text-slate-500">
-          {tokensPerSec > 0 ? `${tokensPerSec.toFixed(1)} tok/s · ` : ''}read-only SquashFS · CPU-only
+          {tokensPerSec > 0 ? `${tokensPerSec.toFixed(1)} tok/s · ` : ''}Offline · CPU-only
         </div>
       </div>
 

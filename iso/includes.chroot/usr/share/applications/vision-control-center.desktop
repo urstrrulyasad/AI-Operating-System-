@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Vision Control Center
+Comment=Network, Bluetooth, Sound, Mic Privacy, Power, Motion, Accessibility & Security
+Exec=/usr/local/bin/vision-control-center
+Icon=/usr/share/vision-desktop/vision-logo.png
+Terminal=false
+Categories=Settings;System;
+Keywords=settings;control center;wifi;bluetooth;sound;power;battery;privacy;accessibility;
+StartupNotify=true

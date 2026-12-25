@@ -1,0 +1,218 @@
+[
+  {
+    "name": "topbar",
+    "layer": "top",
+    "position": "top",
+    "height": 30,
+    "margin-top": 0,
+    "margin-left": 0,
+    "margin-right": 0,
+    "spacing": 4,
+    "modules-left": [
+      "custom/logo",
+      "custom/osname",
+      "custom/apps",
+      "custom/terminal",
+      "custom/files",
+      "custom/browser",
+      "custom/settings"
+    ],
+    "modules-center": [
+      "clock"
+    ],
+    "modules-right": [
+      "custom/installer",
+      "custom/visionsearch",
+      "custom/visionhud",
+      "custom/mic",
+      "backlight",
+      "memory",
+      "cpu",
+      "pulseaudio",
+      "network",
+      "battery",
+      "tray",
+      "custom/power"
+    ],
+    "custom/installer": {
+      "exec": "test -x /usr/local/bin/vision-installer && echo 'Install OS' || true",
+      "interval": 60,
+      "tooltip-format": "Install Vision OS alongside your existing OS or replace it",
+      "on-click": "/usr/local/bin/vision-installer"
+    },
+    "custom/logo": {
+      "format": "◈",
+      "tooltip-format": "All Applications (Super+A)",
+      "on-click": "xfce4-appfinder"
+    },
+    "custom/osname": {
+      "format": "Vision OS",
+      "tooltip-format": "Vision OS 0.1 — Built by Ansar Shaikh\nPress Super (Windows key) or click for Vision Search",
+      "on-click": "sh -c 'pkill -x fuzzel || exec fuzzel'"
+    },
+    "custom/apps": {
+      "format": "Apps",
+      "tooltip-format": "All Applications (Super+A)",
+      "on-click": "xfce4-appfinder"
+    },
+    "custom/terminal": {
+      "format": "Terminal",
+      "tooltip-format": "Open Terminal — install apps with sudo apt (Super+Enter / Ctrl+Alt+T)",
+      "on-click": "foot"
+    },
+    "custom/files": {
+      "format": "Files",
+      "tooltip-format": "File Manager (Super+E)",
+      "on-click": "thunar"
+    },
+    "custom/browser": {
+      "format": "Browser",
+      "tooltip-format": "Web Browser (Super+B)",
+      "on-click": "chromium"
+    },
+    "custom/settings": {
+      "format": "Settings",
+      "tooltip-format": "Vision Control Center",
+      "on-click": "/usr/local/bin/vision-control-center"
+    },
+    "clock": {
+      "format": "{:%a %b %d  %I:%M %p}",
+      "tooltip-format": "<big>{:%Y %B}</big>\n<tt><small>{calendar}</small></tt>"
+    },
+    "custom/visionsearch": {
+      "format": "Search",
+      "tooltip-format": "Vision Search (Super / Super+Space)",
+      "on-click": "sh -c 'pkill -x fuzzel || exec fuzzel'"
+    },
+    "custom/visionhud": {
+      "format": "AI",
+      "tooltip-format": "Open Vision Core Overlay (Super+V)",
+      "on-click": "/usr/local/lib/vision/launch-hud.sh"
+    },
+    "custom/mic": {
+      "exec": "sh -c 'out=$(wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null) || { echo \"NO MIC\"; exit 0; }; case \"$out\" in Volume:*MUTED*) echo \"MIC OFF\" ;; Volume:*) echo \"MIC ON\" ;; *) echo \"NO MIC\" ;; esac'",
+      "interval": 2,
+      "tooltip-format": "Microphone Privacy Status — Click to mute/unmute",
+      "on-click": "sh -c 'wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle 2>/dev/null || true'"
+    },
+    "backlight": {
+      "format": "BRI {percent}%",
+      "scroll-step": 5,
+      "tooltip-format": "Screen Brightness: {percent}%\nScroll up/down or click to adjust",
+      "on-scroll-up": "brightnessctl set +5% >/dev/null 2>&1 || true",
+      "on-scroll-down": "brightnessctl set 5%- >/dev/null 2>&1 || true",
+      "on-click": "/usr/local/bin/vision-control-center --page display"
+    },
+    "memory": {
+      "interval": 3,
+      "format": "MEM {percentage}%",
+      "tooltip-format": "RAM: {used:0.1f}G / {total:0.1f}G\nCompressed zram swap: {swapUsed:0.1f}G / {swapTotal:0.1f}G",
+      "on-click": "gnome-system-monitor"
+    },
+    "cpu": {
+      "interval": 3,
+      "format": "CPU {usage}%",
+      "on-click": "gnome-system-monitor"
+    },
+    "pulseaudio": {
+      "format": "VOL {volume}%",
+      "format-muted": "MUTE",
+      "tooltip-format": "Audio Volume: {volume}%\nScroll to adjust • Click for mixer",
+      "on-scroll-up": "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ >/dev/null 2>&1 || true",
+      "on-scroll-down": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- >/dev/null 2>&1 || true",
+      "on-click": "pavucontrol"
+    },
+    "network": {
+      "format-wifi": "Wi-Fi {signalStrength}%",
+      "format-ethernet": "ETH",
+      "format-disconnected": "Offline",
+      "tooltip-format": "{ifname}: {ipaddr}",
+      "on-click": "/usr/local/bin/vision-control-center --page network"
+    },
+    "battery": {
+      "states": {
+        "warning": 25,
+        "critical": 10
+      },
+      "format": "BAT {capacity}%",
+      "format-charging": "CHG {capacity}%",
+      "format-plugged": "AC {capacity}%",
+      "on-click": "/usr/local/bin/vision-control-center --page power"
+    },
+    "tray": {
+      "icon-size": 15,
+      "spacing": 6
+    },
+    "custom/power": {
+      "format": "⏻",
+      "tooltip-format": "Lock (Super+L) / Power Menu",
+      "on-click": "sh -c 'pkill -x fuzzel || true; choice=$(printf \"Lock Screen\\nLog Out\\nReboot\\nShut Down\" | fuzzel --dmenu -p \"Vision OS: \"); case \"$choice\" in \"Lock Screen\") swaylock -f -c 09090d;; \"Log Out\") wayland-logout;; \"Reboot\") systemctl reboot;; \"Shut Down\") systemctl poweroff;; esac'"
+    }
+  },
+  {
+    "name": "dock",
+    "layer": "top",
+    "position": "bottom",
+    "margin-bottom": 8,
+    "spacing": 4,
+    "exclusive": false,
+    "modules-center": [
+      "custom/dock-allapps",
+      "custom/dock-search",
+      "custom/dock-terminal",
+      "custom/dock-files",
+      "custom/dock-browser",
+      "custom/dock-ai",
+      "custom/dock-store",
+      "custom/dock-settings",
+      "wlr/taskbar"
+    ],
+    "custom/dock-allapps": {
+      "format": "All Apps",
+      "tooltip-format": "All Applications (Super+A)",
+      "on-click": "xfce4-appfinder"
+    },
+    "custom/dock-search": {
+      "format": "Search",
+      "tooltip-format": "Vision Search (Super / Super+Space)",
+      "on-click": "sh -c 'pkill -x fuzzel || exec fuzzel'"
+    },
+    "custom/dock-terminal": {
+      "format": "Terminal",
+      "tooltip-format": "Terminal — install apps with sudo apt (Ctrl+Alt+T)",
+      "on-click": "foot"
+    },
+    "custom/dock-files": {
+      "format": "Files",
+      "tooltip-format": "Files (Super+E)",
+      "on-click": "thunar"
+    },
+    "custom/dock-browser": {
+      "format": "Browser",
+      "tooltip-format": "Chromium Browser (Super+B)",
+      "on-click": "chromium"
+    },
+    "custom/dock-ai": {
+      "format": "Vision AI",
+      "tooltip-format": "Vision AI HUD (Super+V)",
+      "on-click": "/usr/local/lib/vision/launch-hud.sh"
+    },
+    "custom/dock-store": {
+      "format": "Store",
+      "tooltip-format": "Vision Store (APT & Flathub)",
+      "on-click": "/usr/local/bin/vision-store"
+    },
+    "custom/dock-settings": {
+      "format": "Settings",
+      "tooltip-format": "Vision Control Center",
+      "on-click": "/usr/local/bin/vision-control-center"
+    },
+    "wlr/taskbar": {
+      "format": "{icon}",
+      "icon-size": 20,
+      "tooltip-format": "{title}",
+      "on-click": "activate",
+      "on-click-middle": "close"
+    }
+  }
+]

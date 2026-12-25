@@ -19,32 +19,134 @@ ca-certificates
 jq
 htop
 lm-sensors
+pciutils
+usbutils
 unzip
 
-# Audio (PipeWire stack + espeak-ng TTS fallback)
+# Audio (PipeWire stack + Intel/AMD/SOF laptop mic firmware + espeak-ng TTS fallback)
 pipewire
 pipewire-pulse
 pipewire-alsa
 wireplumber
 alsa-utils
+alsa-ucm-conf
+alsa-topology-conf
+firmware-sof-signed
+firmware-intel-sound
 espeak-ng
 
-# Wayland Desktop (lightweight labwc compositor + kiosk HUD)
+# Wayland Desktop (animated macOS-inspired Wayfire compositor, bar, dock, Spotlight & themes)
+wayfire
+wf-shell
+wcm
+waybar
+swaybg
+fuzzel
+mako-notifier
+swaylock
+swayidle
+grim
+slurp
+papirus-icon-theme
+bibata-cursor-theme
+fonts-inter
+network-manager-applet
+blueman
+bluez
+gnome-system-monitor
+gparted
 labwc
 foot
 chromium
 thunar
+mousepad
+gnome-calculator
+xfce4-appfinder
+xarchiver
+pavucontrol
+evince
+ristretto
+vlc
 wlrctl
 wl-clipboard
 brightnessctl
 libnotify-bin
 dbus-x11
 xwayland
+x11-xserver-utils
 mesa-utils
 fonts-jetbrains-mono
 fonts-dejavu-core
+fonts-noto-core
+fonts-liberation2
+adwaita-icon-theme
+hicolor-icon-theme
+gsettings-desktop-schemas
 plymouth
 plymouth-themes
+
+# macOS-style Compressed Memory Management & OOM Desktop Protection
+systemd-zram-generator
+earlyoom
+python3-gi
+gir1.2-gtk-3.0
+
+# Essential Power Management, Credential Storage & Accessibility
+upower
+power-profiles-daemon
+gnome-keyring
+libsecret-tools
+at-spi2-core
+orca
+speech-dispatcher
+
+# Graphical Disk Installer (Calamares — Vision OS branded, replaces Windows or dual-boots)
+calamares
+calamares-settings-debian
+grub-efi-amd64
+grub-efi-amd64-bin
+grub-pc-bin
+efibootmgr
+os-prober
+dosfstools
+e2fsprogs
+parted
+btrfs-progs
+squashfs-tools
+rsync
+cryptsetup
+lvm2
+
+# Universal Linux App Compatibility (Flatpak, AppImage/FUSE, Portals, Qt5/Qt6 Wayland, Desktop Integration)
+flatpak
+xdg-desktop-portal
+xdg-desktop-portal-wlr
+xdg-desktop-portal-gtk
+fuse3
+libfuse2t64
+qtwayland5
+qt6-wayland
+libxcb-cursor0
+xdg-utils
+desktop-file-utils
+shared-mime-info
+libglib2.0-bin
+gvfs
+gvfs-backends
+udisks2
+polkitd
+pkexec
+lxpolkit
+
+# Standard CLI & Archive Tools
+git
+wget
+nano
+file
+tar
+xz-utils
+zstd
+7zip
 
 # Runtime libraries for llama-server, whisper.cpp & vision-daemon
 libopenblas0

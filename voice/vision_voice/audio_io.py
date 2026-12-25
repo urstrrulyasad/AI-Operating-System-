@@ -1,14 +1,17 @@
-"""Audio capture/playback helpers with graceful headless VM degradation."""
+"""Audio capture/playback helpers, device discovery & graceful degradation."""
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import wave
 from dataclasses import dataclass
 from pathlib import Path
+
+from .wake import pcm16_rms
 
 
 @dataclass(frozen=True)
@@ -19,6 +22,22 @@ class AudioCapabilities:
     play_cmd: str | None = None
 
 
+@dataclass(frozen=True)
+class AudioDevice:
+    name: str
+    description: str
+    kind: str  # "source" | "sink"
+    is_monitor: bool = False
+
+
+def pipewire_socket_available() -> bool:
+    """Return True if a PipeWire user socket exists in XDG_RUNTIME_DIR."""
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
+    if not xdg_rt:
+        return False
+    return (Path(xdg_rt) / "pipewire-0").exists()
+
+
 def probe_audio() -> AudioCapabilities:
     """Detect PipeWire/ALSA tooling without failing on headless VMs."""
     if os.name == "nt":
@@ -27,7 +46,7 @@ def probe_audio() -> AudioCapabilities:
     rec = shutil.which("pw-record") or shutil.which("arecord")
     play = shutil.which("pw-play") or shutil.which("aplay")
 
-    # Also verify /dev/snd exists so containers/VMs with zero sound cards degrade cleanly.
+    # Verify /dev/snd exists so containers/VMs with zero sound cards degrade cleanly.
     has_snd = Path("/dev/snd").is_dir() and any(Path("/dev/snd").iterdir())
     if not has_snd:
         return AudioCapabilities(can_record=False, can_play=False, record_cmd=None, play_cmd=None)
@@ -40,40 +59,213 @@ def probe_audio() -> AudioCapabilities:
     )
 
 
+def _filter_source_devices(raw_lines: list[tuple[str, str]]) -> list[AudioDevice]:
+    devices: list[AudioDevice] = []
+    for name, desc in raw_lines:
+        low_n = name.lower()
+        low_d = desc.lower()
+        is_mon = low_n.endswith(".monitor") or "monitor of " in low_d
+        devices.append(AudioDevice(name=name, description=desc or name, kind="source", is_monitor=is_mon))
+    return devices
+
+
+def list_audio_devices(kind: str = "source") -> list[AudioDevice]:
+    """List physical audio inputs or outputs, flagging monitor/virtual sources explicitly."""
+    if os.name == "nt":
+        return []
+    # Prefer pactl (pipewire-pulse) for stable node names & descriptions
+    if shutil.which("pactl"):
+        sub = "sources" if kind == "source" else "sinks"
+        try:
+            p = subprocess.run(["pactl", "list", sub], capture_output=True, text=True, timeout=4, check=False)
+            if p.returncode == 0 and p.stdout:
+                entries: list[tuple[str, str]] = []
+                cur_name = ""
+                cur_desc = ""
+                for ln in p.stdout.splitlines():
+                    s = ln.strip()
+                    if s.startswith("Name:"):
+                        if cur_name:
+                            entries.append((cur_name, cur_desc or cur_name))
+                        cur_name = s.split(":", 1)[1].strip()
+                        cur_desc = ""
+                    elif s.startswith("Description:") and cur_name:
+                        cur_desc = s.split(":", 1)[1].strip()
+                if cur_name:
+                    entries.append((cur_name, cur_desc or cur_name))
+                if kind == "source":
+                    return _filter_source_devices(entries)
+                return [AudioDevice(name=n, description=d, kind="sink", is_monitor=False) for n, d in entries]
+        except Exception:
+            pass
+
+    # Fallback: wpctl status parsing
+    if shutil.which("wpctl"):
+        try:
+            p = subprocess.run(["wpctl", "status"], capture_output=True, text=True, timeout=4, check=False)
+            if p.returncode == 0 and p.stdout:
+                section = "Sources:" if kind == "source" else "Sinks:"
+                in_sec = False
+                results: list[AudioDevice] = []
+                for ln in p.stdout.splitlines():
+                    stripped = ln.strip()
+                    if section in stripped:
+                        in_sec = True
+                        continue
+                    if in_sec:
+                        if not stripped or stripped.endswith(":") or "Filters:" in stripped or "Streams:" in stripped:
+                            if results or "Filters:" in stripped or "Streams:" in stripped or stripped.endswith(":"):
+                                break
+                        m = re.search(r"(\d+)\.\s+([^[]+)", stripped)
+                        if m:
+                            nid, desc = m.group(1), m.group(2).strip()
+                            is_mon = kind == "source" and "monitor" in desc.lower()
+                            results.append(AudioDevice(name=nid, description=desc, kind=kind, is_monitor=is_mon))
+                return results
+        except Exception:
+            pass
+    return []
+
+
+def select_best_microphone(preferred: str = "") -> str | None:
+    """Choose user-preferred mic if present, else best non-monitor physical input."""
+    sources = list_audio_devices("source")
+    physical = [d for d in sources if not d.is_monitor]
+    if preferred:
+        for d in physical:
+            if d.name == preferred or d.description == preferred:
+                return d.name
+    if physical:
+        return physical[0].name
+    return None
+
+
+def get_source_state(target: str | None = None) -> tuple[bool, bool, str]:
+    """Return (available, muted, status_text) for the selected or default mic."""
+    if not shutil.which("wpctl"):
+        return False, False, "wpctl unavailable"
+    node = target or "@DEFAULT_AUDIO_SOURCE@"
+    try:
+        p = subprocess.run(["wpctl", "get-volume", node], capture_output=True, text=True, timeout=3, check=False)
+    except Exception:
+        return False, False, "wpctl error"
+    out = (p.stdout or "").strip()
+    err = (p.stderr or "").strip()
+    combined = f"{out} {err}".lower()
+    if p.returncode != 0 or not out or "translate id error" in combined or "not a valid id" in combined or "'-1'" in combined:
+        return False, False, "No microphone detected"
+    muted = "MUTED" in out.upper()
+    return True, muted, out
+
+
 def write_wav_pcm16(path: Path, pcm_bytes: bytes, sample_rate: int = 16000, channels: int = 1) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    aligned = pcm_bytes[: (len(pcm_bytes) // 2) * 2]
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(channels)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
-        wf.writeframes(pcm_bytes)
+        wf.writeframes(aligned)
     return path
 
 
-def record_clip(seconds: float, caps: AudioCapabilities, sample_rate: int = 16000) -> Path | None:
-    """Record a short mono 16kHz PCM16 WAV clip using pw-record or arecord."""
+def record_raw_pcm(
+    seconds: float,
+    caps: AudioCapabilities,
+    *,
+    sample_rate: int = 16000,
+    target: str | None = None,
+) -> bytes:
+    """Capture mono 16kHz PCM16 bytes cleanly without WAV header corruption."""
     if not caps.can_record or not caps.record_cmd:
-        return None
+        return b""
+    exe = Path(caps.record_cmd).name
+    try:
+        if exe == "pw-record":
+            cmd = [caps.record_cmd, "--raw", "--rate", str(sample_rate), "--channels", "1", "--format", "s16"]
+            if target:
+                cmd.extend(["--target", target])
+            cmd.append("-")
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                pcm_bytes, _ = proc.communicate(timeout=max(0.5, seconds))
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    pcm_bytes, _ = proc.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    pcm_bytes, _ = proc.communicate(timeout=1)
+            if not pcm_bytes:
+                return b""
+            return pcm_bytes[: (len(pcm_bytes) // 2) * 2]
+
+        # ALSA arecord fallback (raw signed 16-bit LE to stdout)
+        cmd = [
+            caps.record_cmd,
+            "-q",
+            "-t",
+            "raw",
+            "-f",
+            "S16_LE",
+            "-r",
+            str(sample_rate),
+            "-c",
+            "1",
+            "-d",
+            str(max(1, int(round(seconds)))),
+        ]
+        if target:
+            cmd.extend(["-D", target])
+        p = subprocess.run(cmd, capture_output=True, timeout=seconds + 3, check=False)
+        if p.returncode != 0 or not p.stdout:
+            return b""
+        return p.stdout[: (len(p.stdout) // 2) * 2]
+    except Exception:
+        return b""
+
+
+def normalize_pcm16(pcm_bytes: bytes, target_rms: float = 0.08, max_gain: float = 15.0) -> bytes:
+    """Boost quiet laptop-mic speech cleanly toward Whisper's sweet spot without clipping or amplifying pure silence."""
+    import struct
+
+    count = len(pcm_bytes) // 2
+    if count == 0:
+        return pcm_bytes
+    rms = pcm16_rms(pcm_bytes)
+    if rms < 0.0005 or rms >= target_rms:
+        return pcm_bytes[: count * 2]
+    gain = min(max_gain, target_rms / rms)
+    if gain <= 1.05:
+        return pcm_bytes[: count * 2]
+    samples = struct.unpack(f"<{count}h", pcm_bytes[: count * 2])
+    boosted = [max(-32768, min(32767, int(s * gain))) for s in samples]
+    return struct.pack(f"<{count}h", *boosted)
+
+
+def record_clip(
+    seconds: float,
+    caps: AudioCapabilities,
+    sample_rate: int = 16000,
+    *,
+    target: str | None = None,
+    preroll_pcm: bytes = b"",
+) -> tuple[Path | None, bytes]:
+    """Record a mono 16kHz PCM16 WAV clip (optional pre-roll + auto-gain). Returns (wav_path, raw_pcm)."""
+    raw_pcm = record_raw_pcm(seconds, caps, sample_rate=sample_rate, target=target)
+    if len(raw_pcm) < 64:
+        return None, b""
+    combined = normalize_pcm16((preroll_pcm + raw_pcm) if preroll_pcm else raw_pcm)
     fd, tmp_name = tempfile.mkstemp(prefix="vision_rec_", suffix=".wav")
     os.close(fd)
     out_path = Path(tmp_name)
-    exe = Path(caps.record_cmd).name
-    if exe == "pw-record":
-        cmd = [caps.record_cmd, "--rate", str(sample_rate), "--channels", "1", "--format", "s16", str(out_path)]
-    else:
-        cmd = [caps.record_cmd, "-f", "S16_LE", "-r", str(sample_rate), "-c", "1", "-d", str(max(1, int(seconds))), str(out_path)]
-
     try:
-        if exe == "pw-record":
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                proc.wait(timeout=max(0.5, seconds))
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                proc.wait(timeout=2)
-        else:
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=seconds + 3, check=False)
-        return out_path if out_path.is_file() and out_path.stat().st_size > 44 else None
+        write_wav_pcm16(out_path, combined, sample_rate=sample_rate, channels=1)
+        return out_path, raw_pcm
     except Exception:
         out_path.unlink(missing_ok=True)
-        return None
+        return None, b""
+
+
+def is_silent_pcm(pcm_bytes: bytes, threshold: float = 0.004) -> bool:
+    return pcm16_rms(pcm_bytes) < threshold

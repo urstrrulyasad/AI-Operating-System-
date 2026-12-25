@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Vision OS Live Welcome — Ubuntu/macOS-style 'Try Vision OS' vs 'Install Vision OS' dialog.
+
+- Only runs on live media (exits immediately if /usr/local/bin/vision-installer is absent).
+- If the user chose 'Install Vision OS' in the boot menu (kernel arg: vision-mode=install),
+  launches the Calamares installer directly.
+- Otherwise displays a sleek dark obsidian/crimson GTK3 chooser.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+INSTALLER = Path("/usr/local/bin/vision-installer")
+DONE_FLAG = Path("/tmp/vision-welcome.done")
+LOGO_PATH = Path("/usr/share/vision-desktop/vision-logo.png")
+CMDLINE = Path("/proc/cmdline")
+
+CSS = b"""
+window {
+    background-color: #0b0c12;
+    color: #f4f4f5;
+    font-family: "Inter", sans-serif;
+}
+headerbar {
+    background-image: none;
+    background-color: #10121c;
+    color: #f4f4f5;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+headerbar button.titlebutton { color: #f4f4f5; border-radius: 999px; }
+headerbar button.titlebutton.close:hover { background-color: #e11d48; color: #ffffff; }
+.card {
+    background-color: #12141e;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 16px;
+    padding: 20px;
+}
+.title {
+    font-size: 28px;
+    font-weight: 800;
+    color: #ffffff;
+}
+.tagline {
+    font-size: 14px;
+    color: #d4d4d8;
+}
+.badge {
+    font-size: 12px;
+    font-weight: 700;
+    color: #ffe4e6;
+    background-color: rgba(225, 29, 72, 0.22);
+    border: 1px solid rgba(244, 63, 94, 0.65);
+    border-radius: 999px;
+    padding: 4px 12px;
+}
+.desc {
+    font-size: 12px;
+    color: #a1a1aa;
+}
+button.btn-try {
+    background-image: none;
+    background-color: #1e2030;
+    color: #f4f4f5;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 12px;
+    padding: 12px 22px;
+    font-size: 14px;
+    font-weight: 600;
+}
+button.btn-try:hover {
+    background-color: #2b2e44;
+    border-color: rgba(255, 255, 255, 0.35);
+}
+button.btn-install {
+    background-image: none;
+    background-color: #e11d48;
+    color: #ffffff;
+    border: 1px solid #fb7185;
+    border-radius: 12px;
+    padding: 12px 22px;
+    font-size: 14px;
+    font-weight: 700;
+}
+button.btn-install:hover {
+    background-color: #f43f5e;
+}
+"""
+
+
+def launch_installer() -> None:
+    subprocess.Popen(
+        [str(INSTALLER)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def main() -> int:
+    if not INSTALLER.exists() or not os.access(INSTALLER, os.X_OK):
+        return 0
+    if DONE_FLAG.exists():
+        return 0
+    DONE_FLAG.touch()
+
+    try:
+        if CMDLINE.exists() and "vision-mode=install" in CMDLINE.read_text(encoding="utf-8", errors="ignore").split():
+            launch_installer()
+            return 0
+    except OSError:
+        pass
+
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, GdkPixbuf, Gtk
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(),
+        provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+    )
+
+    win = Gtk.Window(title="Welcome to Vision OS")
+    win.set_default_size(600, 410)
+    win.set_position(Gtk.WindowPosition.CENTER)
+    win.set_resizable(False)
+    hb = Gtk.HeaderBar()
+    hb.set_show_close_button(True)
+    hb.set_decoration_layout("close,minimize,maximize:")
+    hb.set_title("Welcome to Vision OS")
+    win.set_titlebar(hb)
+    win.connect("destroy", Gtk.main_quit)
+
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+    outer.set_border_width(28)
+    win.add(outer)
+
+    header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    header.set_halign(Gtk.Align.CENTER)
+    if LOGO_PATH.is_file():
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(LOGO_PATH), 88, 88, True)
+        header.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+
+    title = Gtk.Label(label="Welcome to Vision OS")
+    title.get_style_context().add_class("title")
+    header.pack_start(title, False, False, 0)
+
+    tagline = Gtk.Label(label="Intelligence. Built In.  •  Smooth Wayland Desktop")
+    tagline.get_style_context().add_class("tagline")
+    header.pack_start(tagline, False, False, 0)
+
+    badge = Gtk.Label(label="Built by Ansar Shaikh")
+    badge.get_style_context().add_class("badge")
+    badge.set_halign(Gtk.Align.CENTER)
+    header.pack_start(badge, False, False, 2)
+
+    outer.pack_start(header, False, False, 0)
+
+    cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16, homogeneous=True)
+
+    # Left Card: Try Vision OS
+    try_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    try_card.get_style_context().add_class("card")
+    try_desc = Gtk.Label(label="Explore Vision OS safely from USB/RAM without changing Windows or your drive.")
+    try_desc.set_line_wrap(True)
+    try_desc.set_justify(Gtk.Justification.CENTER)
+    try_desc.get_style_context().add_class("desc")
+    btn_try = Gtk.Button(label="Try Vision OS")
+    btn_try.get_style_context().add_class("btn-try")
+    btn_try.connect("clicked", lambda *_: win.close())
+    try_card.pack_start(try_desc, True, True, 0)
+    try_card.pack_start(btn_try, False, False, 0)
+
+    # Right Card: Install Vision OS
+    inst_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    inst_card.get_style_context().add_class("card")
+    inst_desc = Gtk.Label(label="Install Vision OS alongside your existing operating system or replace it.")
+    inst_desc.set_line_wrap(True)
+    inst_desc.set_justify(Gtk.Justification.CENTER)
+    inst_desc.get_style_context().add_class("desc")
+    btn_inst = Gtk.Button(label="Install Vision OS")
+    btn_inst.get_style_context().add_class("btn-install")
+
+    def on_install(*_args: object) -> None:
+        launch_installer()
+        win.close()
+
+    btn_inst.connect("clicked", on_install)
+    inst_card.pack_start(inst_desc, True, True, 0)
+    inst_card.pack_start(btn_inst, False, False, 0)
+
+    cols.pack_start(try_card, True, True, 0)
+    cols.pack_start(inst_card, True, True, 0)
+    outer.pack_start(cols, True, True, 0)
+
+    win.show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

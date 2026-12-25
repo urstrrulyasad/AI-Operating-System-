@@ -58,6 +58,9 @@ exec "${LLAMA_BIN}" \
   --cache-type-k "${KV_TYPE}" \
   --cache-type-v "${KV_TYPE}" \
   --threads "${THREADS}" \
+  --threads-batch "${THREADS}" \
+  --batch-size 512 \
+  --ubatch-size 256 \
   --n-gpu-layers "${GPU_LAYERS}" \
   --jinja \
   --no-webui \
