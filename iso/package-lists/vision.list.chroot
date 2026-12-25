@@ -13,6 +13,18 @@ tzdata
 
 # Networking & Core CLI
 network-manager
+nm-connection-editor
+gir1.2-nm-1.0
+wpasupplicant
+rfkill
+iw
+# Common laptop wireless firmware; works without downloading drivers first.
+firmware-iwlwifi
+firmware-realtek
+firmware-atheros
+firmware-brcm80211
+firmware-mediatek
+firmware-libertas
 iproute2
 curl
 ca-certificates

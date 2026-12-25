@@ -70,6 +70,12 @@ jobs:
       - name: Run voice layer tests
         run: (cd voice && uv run pytest -v --junitxml=../reports/voice-junit.xml)
 
+      - name: Verify native Wi-Fi bindings and connection profiles
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-gi gir1.2-gtk-3.0 gir1.2-nm-1.0
+          /usr/bin/python3 iso/includes.chroot/usr/local/bin/vision-network --check-dependencies
+
       - name: Build HUD & run TypeScript validation
         run: |
           cd hud
