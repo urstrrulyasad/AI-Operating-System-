@@ -27,6 +27,7 @@ import httpx
 
 from .audio_io import (
     PCMStream,
+    pcm_quality,
     get_source_state,
     pipewire_socket_available,
     probe_audio,
@@ -41,7 +42,6 @@ from .wake import (
     acquire_instance_lock,
     consume_ptt_trigger,
     match_wake_word,
-    pcm16_rms,
     strip_whisper_noise,
 )
 
@@ -78,18 +78,18 @@ _STATE_TO_HUD = {
     VoiceState.INITIALIZING: "idle",
     VoiceState.AUDIO_UNAVAILABLE: "audio_unavailable",
     VoiceState.READY: "idle",
-    VoiceState.LISTENING_FOR_WAKE_WORD: "idle",
+    VoiceState.LISTENING_FOR_WAKE_WORD: "wake_listening",
     VoiceState.WAKE_WORD_DETECTED: "listening",
     VoiceState.LISTENING_FOR_COMMAND: "listening",
-    VoiceState.TRANSCRIBING: "thinking",
+    VoiceState.TRANSCRIBING: "transcribing",
     VoiceState.THINKING: "thinking",
     VoiceState.AWAITING_APPROVAL: "awaiting_approval",
     VoiceState.EXECUTING: "executing",
     VoiceState.SPEAKING: "speaking",
     VoiceState.INTERRUPTED: "idle",
     VoiceState.RECOVERING: "idle",
-    VoiceState.MICROPHONE_MUTED: "idle",
-    VoiceState.DISABLED: "idle",
+    VoiceState.MICROPHONE_MUTED: "muted",
+    VoiceState.DISABLED: "disabled",
 }
 
 
@@ -268,6 +268,10 @@ def main() -> int:
         "selected_speaker": "",
         "mic_muted": False,
         "last_rms": 0.0,
+        "last_clipped_percent": 0.0,
+        "audio_quality": "Not tested",
+        "last_stt_outcome": "Waiting for speech",
+        "last_stt_ms": None,
         "last_wake_at": "",
         "last_transcript": "",
         "last_result": "",
@@ -281,12 +285,17 @@ def main() -> int:
         diag["readiness"] = _compute_readiness(
             st, bool(diag["pipewire_ok"]), bool(diag["daemon_ok"]), bool(diag["whisper_ok"])
         )
+        overloaded = diag["audio_quality"] == "Overloaded" and st == VoiceState.LISTENING_FOR_WAKE_WORD
+        if overloaded:
+            diag["readiness"] = "amber"
+            message = "Microphone input is overloaded. Lower input gain or select a different microphone."
         diag["rss_mb"] = _rss_mb()
         write_voice_status(diag)
-        hud_st = _STATE_TO_HUD.get(st, "idle")
+        hud_st = "mic_overloaded" if overloaded else _STATE_TO_HUD.get(st, "idle")
         available = (bool(diag["pipewire_ok"]) and bool(diag["whisper_ok"])
                      and bool(diag["daemon_ok"]) and not bool(diag["mic_muted"])
-                     and st not in {VoiceState.AUDIO_UNAVAILABLE, VoiceState.INITIALIZING, VoiceState.RECOVERING})
+                     and st not in {VoiceState.AUDIO_UNAVAILABLE, VoiceState.INITIALIZING, VoiceState.RECOVERING,
+                                    VoiceState.DISABLED, VoiceState.MICROPHONE_MUTED})
         _post_event(daemon_url, hud_st, transcript=transcript, message=message, audio_available=available)
 
     set_state(VoiceState.INITIALIZING, message="Initializing voice subsystem...")
@@ -331,6 +340,35 @@ def main() -> int:
                 wav.unlink(missing_ok=True)
             return None, b""
         return wav, raw
+
+    def recognize(wav: Path, raw_pcm: bytes) -> tuple[str, int]:
+        """Do not misinterpret saturated input as a command; retain only safe diagnostics."""
+        quality = pcm_quality(raw_pcm)
+        diag["last_rms"] = round(quality.rms, 5)
+        diag["last_clipped_percent"] = round(quality.clipped_fraction * 100, 1)
+        diag["audio_quality"] = "Overloaded" if quality.overloaded else "Signal captured"
+        try:
+            if quality.overloaded:
+                diag["last_stt_outcome"] = "Skipped: overloaded microphone"
+                diag["last_stt_ms"] = None
+                diag["last_error"] = "Microphone signal overloaded; reduce input gain or change microphone."
+                return "", 0
+            diag["last_error"] = ""
+            diag["last_stt_outcome"] = "Recognizing speech"
+            diag["last_stt_ms"] = None
+            set_state(VoiceState.TRANSCRIBING)
+            started = time.monotonic()
+            try:
+                transcript = strip_whisper_noise(stt.transcribe(wav))
+            except Exception:
+                diag["last_stt_outcome"] = "Speech recognition failed"
+                raise
+            elapsed = int((time.monotonic() - started) * 1000)
+            diag["last_stt_ms"] = elapsed
+            diag["last_stt_outcome"] = "Speech recognized" if transcript else "No recognizable speech"
+            return transcript, elapsed
+        finally:
+            wav.unlink(missing_ok=True)
 
     try:
         while not stop_requested:
@@ -450,21 +488,19 @@ def main() -> int:
                 if not wav:
                     # A quiet room is normal, not a crashed microphone.
                     diag["last_rms"] = 0.0
+                    diag["last_clipped_percent"] = 0.0
+                    if diag["audio_quality"] == "Overloaded":
+                        diag["audio_quality"] = "Waiting for speech"
+                        diag["last_error"] = ""
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                     continue
 
-                if not is_ptt and any(consume_ptt_trigger(p) for p in _ptt_trigger_paths()):
-                    is_ptt = True
-                rms = pcm16_rms(raw_pcm)
-                diag["last_rms"] = round(rms, 5)
-
-                try:
-                    set_state(VoiceState.TRANSCRIBING)
-                    t0 = time.monotonic()
-                    transcript = strip_whisper_noise(stt.transcribe(wav))
-                    stt_ms = int((time.monotonic() - t0) * 1000)
-                finally:
+                if not is_ptt and any(p.is_file() for p in _ptt_trigger_paths()):
+                    # The PTT trigger arrived during wake capture; never reinterpret
+                    # previously captured background audio as an authorized command.
                     wav.unlink(missing_ok=True)
+                    continue
+                transcript, stt_ms = recognize(wav, raw_pcm)
 
                 if not transcript:
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
@@ -475,7 +511,7 @@ def main() -> int:
                     command = transcript
                 else:
                     wsens = str(prefs.get("wake_sensitivity", "normal"))
-                    allow_short = bool(prefs.get("allow_short_wake", False))
+                    allow_short = bool(prefs.get("allow_short_wake", True))
                     matched, command = match_wake_word(
                         transcript,
                         wake_word,
@@ -483,30 +519,42 @@ def main() -> int:
                         sensitivity=wsens,
                     )
                     if not matched:
+                        diag["last_stt_outcome"] = "Speech recognized, no wake phrase"
                         set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                         continue
+                    # No wake acknowledgement or command submission after mute/device change.
+                    current_ok, current_muted, _ = get_source_state(mic_target)
+                    current_prefs = load_voice_prefs()
+                    if (paused(force=True) or not current_ok or current_muted
+                            or not current_prefs.get("wake_enabled", True)
+                            or select_best_microphone(str(current_prefs.get("selected_mic", ""))) != mic_target):
+                        close_stream()
+                        set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
+                        continue
+                    diag["last_stt_outcome"] = "Wake word recognized"
                     diag["last_wake_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                     set_state(VoiceState.WAKE_WORD_DETECTED, transcript=transcript, message="Wake word detected.")
 
                     if not command:
                         set_state(VoiceState.LISTENING_FOR_COMMAND, message="Listening for command...")
-                        # Visual acknowledgement keeps speech recorded during Whisper inference.
-                        # Do not play TTS before the follow-up capture (which would mask speech).
-                        follow, follow_pcm = capture(6.0, mic_target, max(0.0005, user_sens * 0.6))
+                        # First preserve any command spoken immediately after the wake phrase.
+                        follow, follow_pcm = capture(0.7, mic_target, max(0.0005, user_sens * 0.6))
+                        current_prefs = load_voice_prefs()
+                        current_ok, current_muted, _ = get_source_state(mic_target)
+                        if (not follow and not paused(force=True) and current_ok and not current_muted
+                                and current_prefs.get("wake_enabled", True)
+                                and select_best_microphone(str(current_prefs.get("selected_mic", ""))) == mic_target):
+                            # No immediate command: acknowledge the wake word, then listen.
+                            if current_prefs.get("always_speak", True) and tts.available():
+                                set_state(VoiceState.SPEAKING, message="Wake word recognized.")
+                                speak("Yes, I am listening.")
+                                set_state(VoiceState.LISTENING_FOR_COMMAND, message="Listening for command...")
+                            follow, follow_pcm = capture(6.0, mic_target, max(0.0005, user_sens * 0.6))
                         if not follow:
                             set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                             continue
-                        try:
-                            follow_rms = pcm16_rms(follow_pcm)
-                            diag["last_rms"] = round(follow_rms, 5)
-                            set_state(VoiceState.TRANSCRIBING)
-                            t0 = time.monotonic()
-                            command = strip_whisper_noise(stt.transcribe(follow))
-                            stt_ms = int((time.monotonic() - t0) * 1000)
-                            diag["last_transcript"] = redact_log_text(command)
-                            _log(f"follow-up ({stt_ms}ms, rms={follow_rms:.4f})")
-                        finally:
-                            follow.unlink(missing_ok=True)
+                        command, stt_ms = recognize(follow, follow_pcm)
+                        _log(f"follow-up ({stt_ms}ms)")
                         if not command:
                             set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                             continue
@@ -519,6 +567,7 @@ def main() -> int:
                         or select_best_microphone(str(current_prefs.get("selected_mic", ""))) != mic_target
                         or (not is_ptt and not current_prefs.get("wake_enabled", True))):
                     close_stream()
+                    set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                     continue
                 if re.fullmatch(r"(?:stop\s+listening|go\s+to\s+sleep|cancel)", command.strip().lower().rstrip(".!?")):
                     if command.strip().lower().rstrip(".!?") != "cancel":
