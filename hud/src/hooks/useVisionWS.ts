@@ -41,7 +41,7 @@ export function useVisionWS() {
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [auditValid, setAuditValid] = useState(true);
-  const [theme, setTheme] = useState<HudTheme>('vision-crimson');
+  const [theme, setTheme] = useState<HudTheme>('jarvis-cyan');
   const [liveSteps, setLiveSteps] = useState<ToolStep[]>([]);
 
   const refreshSidePanels = useCallback(async () => {

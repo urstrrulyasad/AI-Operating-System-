@@ -16,12 +16,12 @@
 }
 
 [data-theme='jarvis-cyan'] {
-  --vision-bg: #050a12;
+  --vision-bg: #06111e;
   --vision-panel: rgba(10, 22, 36, 0.78);
   --vision-border: rgba(0, 229, 255, 0.26);
-  --vision-accent: #00e5ff;
+  --vision-accent: #63e6ec;
   --vision-accent-soft: rgba(0, 229, 255, 0.14);
-  --vision-glow: 0 0 28px rgba(0, 229, 255, 0.42);
+  --vision-glow: 0 0 20px rgba(99, 230, 236, 0.28);
   --vision-text: #e8f7ff;
   --vision-muted: #7ea3b8;
 }

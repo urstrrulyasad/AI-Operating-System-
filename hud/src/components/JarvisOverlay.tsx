@@ -63,14 +63,14 @@ export const JarvisOverlay: React.FC<Props> = ({
   const voiceOnly = state === 'idle' && !voice.muted;
   const isTranscribing = voiceOnly && voice.state === 'transcribing';
   const micOverloaded = voiceOnly && voice.state === 'mic_overloaded';
-  const wakeListening = voiceOnly && voice.state === 'wake_listening';
-  const statusText = voiceOnly && voice.state === 'muted'
+  const wakeListening = voice.state === 'wake_listening' && !voice.muted;
+  const statusText = state === 'idle' && (voice.muted || voice.state === 'muted')
     ? 'MICROPHONE PAUSED'
     : micOverloaded
     ? 'CHECK MICROPHONE'
     : isTranscribing
       ? 'RECOGNIZING SPEECH'
-      : wakeListening
+      : wakeListening && state === 'idle'
         ? 'WAITING FOR WAKE WORD'
         : voiceOnly && voice.state === 'disabled'
           ? 'VOICE DISABLED'
@@ -129,7 +129,7 @@ export const JarvisOverlay: React.FC<Props> = ({
         {!voice.muted && voice.audio_available && (
           <span
             className={`w-2 h-2 rounded-full ${micListening ? 'bg-rose-400' : 'bg-emerald-400'} ${
-              micListening && !reducedMotion ? 'animate-ping' : ''
+              micListening && animate ? 'animate-ping' : ''
             }`}
           />
         )}
@@ -145,6 +145,15 @@ export const JarvisOverlay: React.FC<Props> = ({
               <stop offset="100%" stopColor={accent} stopOpacity="0" />
             </radialGradient>
           </defs>
+          <g stroke={accent} strokeWidth="1" opacity=".35">
+            <path d="M10 54 V10 H54 M226 10 H270 V54 M270 226 V270 H226 M54 270 H10 V226" fill="none" />
+            <path d="M140 2 V16 M140 264 V278 M2 140 H16 M264 140 H278" />
+            {Array.from({ length: 24 }, (_, i) => {
+              const a = i * Math.PI / 12;
+              return <line key={i} x1={140 + 126 * Math.cos(a)} y1={140 + 126 * Math.sin(a)}
+                x2={140 + 133 * Math.cos(a)} y2={140 + 133 * Math.sin(a)} />;
+            })}
+          </g>
           <circle cx="140" cy="140" r="126" fill="url(#jarvisCoreGlow)" className={animate ? 'orb-pulse' : ''} />
           <circle
             cx="140"
@@ -155,7 +164,7 @@ export const JarvisOverlay: React.FC<Props> = ({
             strokeOpacity={a11yMode ? '0.65' : '0.28'}
             strokeWidth={a11yMode ? '2.5' : '1.5'}
             strokeDasharray="6 10 2 10"
-            className={reducedMotion ? '' : isWorking ? 'orb-spin-fast' : 'orb-spin'}
+            className={animate ? 'orb-spin-fast' : ''}
           />
           <circle
             cx="140"
@@ -166,7 +175,7 @@ export const JarvisOverlay: React.FC<Props> = ({
             strokeOpacity={a11yMode ? '0.88' : '0.58'}
             strokeWidth="2.5"
             strokeDasharray="64 26 24 26"
-            className={reducedMotion ? '' : isWorking ? 'orb-spin-rev-fast' : 'orb-spin-rev'}
+            className={animate ? 'orb-spin-rev-fast' : ''}
           />
           <circle
             cx="140"
@@ -177,7 +186,7 @@ export const JarvisOverlay: React.FC<Props> = ({
             strokeOpacity="0.78"
             strokeWidth="1.5"
             strokeDasharray="18 12"
-            className={reducedMotion ? '' : isWorking ? 'orb-spin-fast' : 'orb-spin'}
+            className={animate ? 'orb-spin-fast' : ''}
           />
           <polygon
             points="140,86 187,113 187,167 140,194 93,167 93,113"
@@ -187,7 +196,8 @@ export const JarvisOverlay: React.FC<Props> = ({
             className={animate ? 'orb-pulse' : ''}
           />
           <circle cx="140" cy="140" r="30" fill={accent} fillOpacity={isWorking ? '0.32' : '0.16'} stroke={accent} strokeWidth="2" className={animate ? 'orb-pulse' : ''} />
-          <circle cx="140" cy="140" r="11" fill={isWorking ? '#fff1f2' : accent} />
+          <path d="M122 126 L140 157 L158 126 M130 126 L140 144 L150 126" stroke={isWorking ? '#fff1f2' : accent}
+            strokeWidth="2.5" fill="none" strokeLinejoin="round" />
         </svg>
       </div>
 
@@ -222,7 +232,7 @@ export const JarvisOverlay: React.FC<Props> = ({
           </div>
         )}
 
-        {isWorking && !isTranscribing && (
+        {(state === 'thinking' || state === 'executing' || state === 'awaiting_approval') && (
           <button
             onClick={onCancel}
             aria-label="Stop current AI task"
@@ -234,6 +244,11 @@ export const JarvisOverlay: React.FC<Props> = ({
 
         {voiceOnly && voice.message && (
           <p className="max-w-md text-center text-xs text-amber-100">{voice.message}</p>
+        )}
+        {(state === 'thinking' || state === 'executing' || state === 'awaiting_approval') && (
+          <p className="text-xs text-slate-300 text-center max-w-sm">
+            {voice.muted ? 'Microphone paused.' : 'Say “Hey Vision, stop current task” to interrupt, or add your next command.'}
+          </p>
         )}
         {!isWorking && !micOverloaded && effectiveState === 'idle' && voice.state !== 'disabled' && voice.state !== 'muted' && (
           <p className={`font-mono tracking-wider text-slate-300 ${a11yMode ? 'text-sm' : 'text-xs'}`}>
@@ -324,7 +339,7 @@ export const JarvisOverlay: React.FC<Props> = ({
           {verified ? 'SEALED' : 'LOCKED'}
         </span>
         <span>·</span>
-        <span>VISION OS v0.1 · BUILT BY ANSAR SHAIKH</span>
+        <span>VISION OS v0.1</span>
       </div>
     </div>
   );

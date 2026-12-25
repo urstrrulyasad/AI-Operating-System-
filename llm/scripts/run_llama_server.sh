@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Boot-time launcher for vision-llm.service.
-# Reads the sealed /usr/share/vision/model.toml descriptor, reserves 1 physical
-# CPU core for the Wayland HUD & PipeWire voice stack, and enables q8_0 KV cache
+# Reads the sealed /usr/share/vision/model.toml descriptor, reserves 2 logical
+# CPU threads for the Wayland HUD & PipeWire voice stack, and enables q8_0 KV cache
 # quantization for smooth operation on 8 GB RAM CPU-only machines.
 
 CONFIG_FILE="${VISION_CONFIG_PATH:-/usr/share/vision/model.toml}"
@@ -19,7 +19,7 @@ print(
     m.get("port", 8081),
     m.get("context_size", 4096),
     m.get("kv_cache_type", "q8_0"),
-    m.get("threads_reserve", 1),
+    max(2, m.get("threads_reserve", 2)),
     m.get("gpu_layers", 0),
 )
 PY
@@ -31,11 +31,11 @@ if [[ ! -f "${MODEL_FILE}" ]]; then
   exit 1
 fi
 
-TOTAL_CORES="$(nproc --all 2>/dev/null || echo 4)"
+TOTAL_CORES="$(nproc 2>/dev/null || echo 4)"
 THREADS=$(( TOTAL_CORES - RESERVE ))
 if (( THREADS < 1 )); then THREADS=1; fi
-# Avoid oversubscribing SMT threads beyond 8 for tiny 1.5B CPU models.
-if (( THREADS > 8 )); then THREADS=8; fi
+# Cap inference at three workers to leave capacity for voice and desktop.
+if (( THREADS > 3 )); then THREADS=3; fi
 
 # CPU ISA feature check (prevent unexpected SIGILL on older SSE4.2-only CPUs)
 if [[ -r /proc/cpuinfo ]] && ! grep -q '\bavx2\b' /proc/cpuinfo; then
@@ -59,8 +59,8 @@ exec "${LLAMA_BIN}" \
   --cache-type-v "${KV_TYPE}" \
   --threads "${THREADS}" \
   --threads-batch "${THREADS}" \
-  --batch-size 512 \
-  --ubatch-size 256 \
+  --batch-size 256 \
+  --ubatch-size 128 \
   --n-gpu-layers "${GPU_LAYERS}" \
   --jinja \
   --no-webui \

@@ -1,6 +1,6 @@
 [Plymouth Theme]
 Name=Vision OS
-Description=Vision OS boot splash theme (Built by Ansar Shaikh)
+Description=Vision OS boot splash theme
 ModuleName=script
 
 [script]

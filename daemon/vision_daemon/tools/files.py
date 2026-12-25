@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import os
+import asyncio
+import subprocess
+import tempfile
+import zipfile
+import xml.etree.ElementTree as ET
 import shutil
 import time
 from pathlib import Path
@@ -67,10 +72,47 @@ def _file_search(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     return {"ok": True, "matches": matches, "truncated": False}
 
 
-def _file_read(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+def _read_file_sync(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     path = _resolve_user_path(str(args.get("path", "")))
     if not path.is_file():
         return {"ok": False, "error": f"File not found: {path}"}
+    suffix = path.suffix.lower()
+    if suffix in {".pdf", ".docx"}:
+        if path.stat().st_size > 25 * 1024 * 1024:
+            return {"ok": False, "error": "Document exceeds 25 MiB extraction limit."}
+        try:
+            if suffix == ".pdf":
+                if not shutil.which("pdftotext"):
+                    return {"ok": False, "error": "PDF text extractor unavailable."}
+                with tempfile.TemporaryDirectory(prefix="vision-document-") as tmp:
+                    out = Path(tmp) / "document.txt"
+                    subprocess.run(["pdftotext", "-f", "1", "-l", "20", "-layout", str(path), str(out)],
+                                   check=True, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    with out.open("rb") as handle:
+                        data = handle.read(MAX_READ_BYTES + 1)
+                content = data[:MAX_READ_BYTES].decode("utf-8", errors="replace")
+                truncated = len(data) > MAX_READ_BYTES or content.count("\f") >= 20
+            else:
+                with zipfile.ZipFile(path) as archive:
+                    info = archive.getinfo("word/document.xml")
+                    if info.file_size > 2 * 1024 * 1024:
+                        return {"ok": False, "error": "Word document XML exceeds extraction limit."}
+                    raw = archive.read(info)
+                if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+                    return {"ok": False, "error": "Document contains unsupported XML declarations."}
+                root = ET.fromstring(raw)
+                ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+                text = "\n".join("".join(t.text or "" for t in part.iter(ns + "t"))
+                                 for part in root.iter(ns + "p"))
+                content = text[:MAX_READ_BYTES]
+                truncated = len(text) > MAX_READ_BYTES
+            if not content.strip():
+                return {"ok": False, "error": "No extractable text; scanned documents may require OCR."}
+            return {"ok": True, "path": str(path), "content": content, "truncated": truncated,
+                    "extraction_scope": "first 20 pages, text only" if suffix == ".pdf" else "main document text only"}
+        except (OSError, ValueError, RuntimeError, KeyError, zipfile.BadZipFile, ET.ParseError,
+                subprocess.SubprocessError):
+            return {"ok": False, "error": "Document text extraction failed."}
     # Read only the promised amount; slicing read_bytes() loads the entire file.
     with path.open("rb") as handle:
         data = handle.read(MAX_READ_BYTES + 1)
@@ -82,6 +124,14 @@ def _file_read(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         "content": data.decode("utf-8", errors="replace"),
         "truncated": truncated,
     }
+
+
+def _file_read(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    return _read_file_sync(args, ctx)
+
+
+async def _file_read_async(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    return await asyncio.to_thread(_file_read, args, ctx)
 
 
 def _file_write(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -175,7 +225,7 @@ def register(reg: ToolRegistry) -> None:
             "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 1024}},
             "required": ["path"],
         },
-        _file_read,
+        _file_read_async,
     )
     reg.register(
         "file_write",

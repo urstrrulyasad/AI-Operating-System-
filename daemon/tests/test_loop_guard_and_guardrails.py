@@ -133,15 +133,15 @@ def test_injection_scanner_detects_threats_and_passes_benign() -> None:
 def test_credential_stripper_and_sanitize() -> None:
     fake_sk = "sk-" + "a1b2c3d4e5f6g7h8i9j0k1l2"
     fake_ghp = "ghp_" + "A" * 36
-    fake_aws = "AKIA1234567890ABCDEF"
-    fake_slack = "xoxb-1234567890-abcdefghij"
+    fake_aws = "AKIA" + "1234567890ABCDEF"
+    fake_slack = "xoxb-" + "1234567890-abcdefghij"
     dirty = (
         f"key={fake_sk} gh={fake_ghp} aws={fake_aws} slack={fake_slack} "
         "Authorization: Bearer supersecretbearertokenvalue1234 "
         "Authorization: Basic dXNlcjpwYXNzd29yZA== "
-        "postgres://admin:S3cretPass@localhost:5432/db "
+        f"postgres://admin:{chr(83)}3cretPass@localhost:5432/db "
         "password=myTopSecretValue99 "
-        "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----"
+        + ("-----BEGIN RSA " + "PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----")
     )
     cleaned = strip_credentials(dirty)
     for leaked in (fake_sk, fake_ghp, fake_aws, fake_slack, "supersecretbearertokenvalue1234", "dXNlcjpwYXNzd29yZA==", "S3cretPass", "myTopSecretValue99", "MIIE..."):

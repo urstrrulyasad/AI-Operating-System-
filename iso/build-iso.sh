@@ -97,6 +97,17 @@ SEALED_STAGE="config/includes.chroot/usr/share/vision"
 mkdir -p "${SEALED_STAGE}/model" "${SEALED_STAGE}/voice" "${SEALED_STAGE}/prompts" "${SEALED_STAGE}/schemas" "${SEALED_STAGE}/hud"
 cp "${MODEL_SRC_FILE}" "${SEALED_STAGE}/model/vision-llm.gguf"
 cp "${REPO_ROOT}/iso/model-pack/model.toml" "${SEALED_STAGE}/model.toml"
+# The selected model must match its sealed descriptor and known digest, even on
+# a model cache hit. Keep the public pipeline's existing licensed preset list.
+case "${PRESET}" in
+  qwen2.5-3b) MODEL_ID="vision-default-qwen2.5-3b-q4_k_m"; MODEL_SHA="626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d" ;;
+  qwen2.5-1.5b) MODEL_ID="vision-compact-qwen2.5-1.5b-q4_k_m"; MODEL_SHA="6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e" ;;
+  qwen3-0.6b) MODEL_ID="vision-slim-qwen3-0.6b-q8_0"; MODEL_SHA="9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031" ;;
+  *) echo "Unsupported model preset: ${PRESET}" >&2; exit 1 ;;
+esac
+echo "${MODEL_SHA}  ${SEALED_STAGE}/model/vision-llm.gguf" | sha256sum -c -
+sed -i -e "s/^id = .*/id = \"${MODEL_ID}\"/" -e "s/^preset = .*/preset = \"${PRESET}\"/" "${SEALED_STAGE}/model.toml"
+
 cp "${VOICE_SRC_DIR}/"* "${SEALED_STAGE}/voice/"
 cp "${REPO_ROOT}/config/policy.toml" "${SEALED_STAGE}/policy.toml"
 cp "${REPO_ROOT}/llm/prompts/system.md" "${SEALED_STAGE}/prompts/system.md"
@@ -269,7 +280,7 @@ fi
 
 # Brand OS identity (preserve VERSION_CODENAME=trixie & ID_LIKE=debian for apt compatibility)
 cat > /etc/os-release <<'OSREL'
-PRETTY_NAME="Vision OS 0.1 — Built by Ansar Shaikh"
+PRETTY_NAME="Vision OS 0.1"
 NAME="Vision OS"
 VERSION_ID="13"
 VERSION="0.1 (Trixie Core)"
@@ -280,12 +291,11 @@ ID_LIKE=debian
 HOME_URL="https://github.com/urstrrulyasad/AI-Operating-System-"
 SUPPORT_URL="https://github.com/urstrrulyasad/AI-Operating-System-/issues"
 BUG_REPORT_URL="https://github.com/urstrrulyasad/AI-Operating-System-/issues"
-BUILD_BY="Ansar Shaikh"
 OSREL
 cp /etc/os-release /usr/lib/os-release
 
 cat > /etc/issue <<'ISSUE'
-Vision OS 0.1 — Intelligence. Built In. (Built by Ansar Shaikh) \n \l
+Vision OS 0.1 — Intelligence. Built In. \n \l
 
 ISSUE
 cp /etc/issue /etc/issue.net
@@ -293,7 +303,6 @@ cp /etc/issue /etc/issue.net
 cat > /etc/motd <<'MOTD'
 ===============================================================
   Vision OS 0.1 — Intelligence. Built In.
-  Built by: Ansar Shaikh
   Linux 6.12 LTS • Offline AI (CPU-Only) • Flatpak & AppImage
 ===============================================================
 MOTD

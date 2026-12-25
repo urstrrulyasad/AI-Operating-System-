@@ -12,7 +12,7 @@ port = 8081
 chat_template = "chatml"
 context_size = 4096
 kv_cache_type = "q8_0"
-threads_reserve = 1
+threads_reserve = 2
 gpu_layers = 0
 temperature = 0.2
 max_tokens = 384
@@ -31,14 +31,14 @@ push_to_talk_key = "Super+Space"
 barge_in = true
 
 [hud]
-theme = "vision-crimson"
+theme = "jarvis-cyan"
 daemon_host = "127.0.0.1"
 daemon_port = 8765
 
 [policy]
 file = "/usr/share/vision/policy.toml"
 confirm_timeout_seconds = 60
-max_agent_steps = 5
+max_agent_steps = 8
 
 [integrity]
 manifest_file = "/usr/share/vision/manifest.sha256"

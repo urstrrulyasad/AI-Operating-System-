@@ -147,7 +147,7 @@ def synthetic_pcm(phrase: str, voice: str, directory: Path) -> bytes:
     return b"\0" * 9600 + struct.pack(f"<{len(output)}h", *output) + b"\0" * 16000
 
 
-@unittest.skipUnless(importlib.util.find_spec("pocketsphinx") and (shutil.which("espeak-ng") or shutil.which("ffmpeg")),
+@unittest.skipUnless(importlib.util.find_spec("pocketsphinx") and (shutil.which("espeak-ng") or shutil.which("ffmpeg") or shutil.which("flite")),
                      "native PocketSphinx and local speech synthesizer required")
 class RealKeywordTests(unittest.TestCase):
     def test_sealed_native_decoder_and_two_synthetic_wake_phrases(self):
@@ -164,6 +164,16 @@ class RealKeywordTests(unittest.TestCase):
                 if shutil.which("espeak-ng"):
                     results += [detector.possible_wake(synthetic_pcm(phrase, voice, root))
                                 for voice in ("en-us", "en-gb", "en-us+m3")]
+                if shutil.which("flite"):
+                    for voice in ("slt", "kal", "rms"):
+                        wav = root / f"{voice}.wav"
+                        subprocess.run(["flite", "-voice", voice, "-t", phrase, "-o", str(wav)],
+                                       check=True, timeout=15, capture_output=True)
+                        with wave.open(str(wav), "rb") as source:
+                            if source.getframerate() != 16000 or source.getsampwidth() != 2:
+                                continue
+                            audio = source.readframes(source.getnframes())
+                        results.append(detector.possible_wake(b"\0" * 9600 + audio + b"\0" * 16000))
                 if shutil.which("ffmpeg"):
                     for voice in ("slt", "kal", "rms"):
                         try:

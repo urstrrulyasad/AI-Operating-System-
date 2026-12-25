@@ -53,9 +53,9 @@ stacksidebar row {
     font-weight: 500;
 }
 stacksidebar row:selected {
-    background-color: rgba(225, 29, 72, 0.24);
+    background-color: rgba(22, 111, 135, 0.38);
     color: #ffffff;
-    border-left: 3px solid #f43f5e;
+    border-left: 3px solid #63e6ec;
     font-weight: 700;
 }
 .page-title { font-size: 20px; font-weight: 800; color: #ffffff; }
@@ -79,12 +79,12 @@ button.action {
     font-size: 12px;
     font-weight: 600;
 }
-button.action:hover { background-color: #2c3147; border-color: #f43f5e; }
+button.action:hover { background-color: #2c3147; border-color: #63e6ec; }
 button.accent {
     background-image: none;
-    background-color: #e11d48;
+    background-color: #166f87;
     color: #ffffff;
-    border: 1px solid #fb7185;
+    border: 1px solid #63e6ec;
     border-radius: 10px;
     padding: 7px 14px;
     font-size: 12px;
@@ -457,7 +457,7 @@ def main() -> int:
     hb.set_show_close_button(True)
     hb.set_decoration_layout("close,minimize,maximize:")
     hb.set_title("Settings")
-    hb.set_subtitle("Vision OS Control Center • Built by Ansar Shaikh")
+    hb.set_subtitle("Vision OS Control Center")
     win.set_titlebar(hb)
     win.connect("destroy", Gtk.main_quit)
 
@@ -997,7 +997,9 @@ def main() -> int:
     c_sys, _ = make_card(
         "About This Computer",
         f"OS: Vision OS 0.1 (Debian 13 Trixie Core)\n"
-        f"Built by: Ansar Shaikh\n"
+        f"Developer: Ansar Shaikh\n"
+        f"Contact: 9423235708\n"
+        f"Email: webdev.ansar@gmail.com\n"
         f"Kernel: Linux {platform.release()}\n"
         f"Processor: {cpu_name}\n"
         f"Memory: {ram_total}\n"

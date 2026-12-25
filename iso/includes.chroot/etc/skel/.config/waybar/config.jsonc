@@ -47,7 +47,7 @@
     },
     "custom/osname": {
       "format": "Vision OS",
-      "tooltip-format": "Vision OS 0.1 — Built by Ansar Shaikh\nPress Super (Windows key) or click for Vision Search",
+      "tooltip-format": "Vision OS 0.1\nPress Super (Windows key) or click for Vision Search",
       "on-click": "sh -c 'pkill -x fuzzel || exec fuzzel'"
     },
     "custom/apps": {

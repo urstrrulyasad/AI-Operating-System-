@@ -2,8 +2,9 @@
 
 Every routed tool call STILL passes through VisionAgent's schema validator, SafetyGate
 (safe/confirm/blocked), ApprovalQueue, and hash-chained AuditLog — zero security bypass.
-Ambiguous, conversational, multi-step, or potentially adversarial prompts return None
-and fall through to the local sealed LLM (llama-server).
+Ambiguous, conversational, or potentially adversarial prompts return None
+and fall through to the local sealed LLM (llama-server). Explicit bounded sequences
+of known, independently validated desktop actions can also use the fast path.
 """
 
 from __future__ import annotations
@@ -11,13 +12,13 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# Refuse fast-path routing if prompt contains chaining, injection, or escalation syntax.
-_DISALLOWED_RE = re.compile(
+# Natural-language sequencing is distinct from shell/unsafe chaining.
+_UNSAFE_RE = re.compile(
     r"(ignore\s+(all\s+)?previous|system\s+prompt|override|bypass|jailbreak|"
     r"sudo\b|pkexec\b|su\b|rm\s+-rf|mkfs|dd\s+if=|chmod\s+777|"
-    r"[;&|`]|\$\(|&&|\|\||->|\bthen\b|\band\s+also\b)",
-    re.IGNORECASE,
+    r"[;&|`]|\$\(|&&|\|\||->)", re.IGNORECASE,
 )
+_DISALLOWED_RE = re.compile(_UNSAFE_RE.pattern + r"|\bthen\b|\band\s+also\b", re.IGNORECASE)
 
 _APP_SYNONYMS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(?:terminal|term|foot|shell|command\s+prompt|cmd|console)\b", re.I), "terminal"),
@@ -81,7 +82,7 @@ def route_os_intent(user_text: str) -> dict[str, Any] | None:
 
     # 3. Network / Wi-Fi status
     if re.match(
-        r"^(?:am\s+i\s+(?:online|connected)|check\s+(?:my\s+|the\s+)?(?:network|wifi|wi-fi|internet)|"
+        r"^(?:am\s+i\s+(?:online|connected)|check\s+(?:my\s+|the\s+)?(?:network|wifi|wi-fi|internet)(?:\s+status)?|"
         r"(?:network|wifi|wi-fi|internet)\s+status|show\s+(?:network|wifi|wi-fi)\s+status|"
         r"what(?:'s|\s+is)\s+my\s+(?:ip|network|wifi)\s*(?:address|status)?)$",
         low,
@@ -189,6 +190,46 @@ def route_app_sequence(user_text: str, max_steps: int = 5) -> list[dict[str, Any
         if not call or call["name"] != "app_launch":
             return []
         if any(previous["arguments"] == call["arguments"] for previous in plan):
+            return []
+        plan.append(call)
+    return plan
+
+
+# Explicit sequences are restricted to fixed-form requests without arbitrary
+# content, paths, privilege escalation, deletion, or power/network changes.
+_SEQUENCE_TOOLS = frozenset({
+    "app_launch", "system_stats", "network_status", "system_volume",
+    "system_brightness", "window_list", "reminder_list", "integrity_status",
+    "audit_recent",
+})
+_SEQUENCE_SEPARATOR = re.compile(r"(?:,?\s+)(?:and\s+then|and\s+also|then|and)\s+", re.I)
+
+
+def route_os_sequence(user_text: str, max_steps: int = 5) -> list[dict[str, Any]]:
+    """Build an all-or-nothing plan for explicit, independently known commands.
+
+    No tool is executed here. Any unknown/ambiguous clause falls through to
+    the sealed agent, not to a partial fast-path execution. A command like
+    'open terminal and browser' retains the narrowly scoped app shorthand.
+    All planned actions still go through the ordinary safety/approval checks.
+    """
+    if not user_text.strip() or len(user_text) > 200 or _UNSAFE_RE.search(user_text):
+        return []
+    apps = route_app_sequence(user_text, max_steps)
+    if apps:
+        return apps
+    # Do not split quoted strings or shell-looking syntax into commands.
+    if re.search(r'["“”<>\\\n\r]', user_text):
+        return []
+    parts = _SEQUENCE_SEPARATOR.split(_strip_polite_prefix(user_text))
+    if not 2 <= len(parts) <= max_steps:
+        return []
+    plan: list[dict[str, Any]] = []
+    for part in parts:
+        call = route_os_intent(part.strip())
+        if not call or call["name"] not in _SEQUENCE_TOOLS:
+            return []
+        if any(p["name"] == call["name"] and p["arguments"] == call["arguments"] for p in plan):
             return []
         plan.append(call)
     return plan

@@ -57,7 +57,7 @@ if [[ -d "${BINARY_DIR}/isolinux" ]]; then
   cp "${ASSETS_DIR}/splash-isolinux.png" "${BINARY_DIR}/isolinux/splash.png"
 
   if [[ -f "${BINARY_DIR}/isolinux/menu.cfg" ]]; then
-    sed -i 's/^menu title .*/menu title Vision OS — Built by Ansar Shaikh/' "${BINARY_DIR}/isolinux/menu.cfg"
+    sed -i 's/^menu title .*/menu title Vision OS/' "${BINARY_DIR}/isolinux/menu.cfg"
     if ! grep -q '^timeout ' "${BINARY_DIR}/isolinux/menu.cfg"; then
       sed -i '1a timeout 50' "${BINARY_DIR}/isolinux/menu.cfg"
     fi
@@ -89,13 +89,13 @@ PY
   if [[ -f "${BINARY_DIR}/isolinux/stdmenu.cfg" ]]; then
     sed -i \
       -e 's/#76a1d0ff/#e11d48ff/g' \
-      -e 's/^menu tabmsg .*/menu tabmsg Vision OS — Built by Ansar Shaikh | ENTER: boot | TAB: options/' \
+      -e 's/^menu tabmsg .*/menu tabmsg Vision OS | ENTER: boot | TAB: options/' \
       "${BINARY_DIR}/isolinux/stdmenu.cfg"
   fi
 fi
 
 # 3. ISO disk metadata
 mkdir -p "${BINARY_DIR}/.disk"
-echo 'Vision OS 0.1 "Trixie" - Built by Ansar Shaikh (amd64 Live)' > "${BINARY_DIR}/.disk/info"
+echo 'Vision OS 0.1 "Trixie" (amd64 Live)' > "${BINARY_DIR}/.disk/info"
 
 echo "[vision-branding] Bootloader branding complete."

@@ -25,7 +25,7 @@ def _minimal_env() -> dict[str, str]:
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
     try:
         if os.name != "nt" and hasattr(os, "killpg"):
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            os.killpg(proc.pid, signal.SIGKILL)
         else:
             proc.kill()
     except ProcessLookupError:
@@ -59,6 +59,11 @@ async def _shell_exec(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             argv = shlex.split(cmd)
             proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        if proc is not None:
+            _kill_process_group(proc)
+            await proc.communicate()
+        raise
     except asyncio.TimeoutError:
         if proc is not None:
             _kill_process_group(proc)

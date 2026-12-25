@@ -30,9 +30,9 @@ title.sprite.SetX(cx - title.image.GetWidth() / 2);
 title.sprite.SetY(cy + logo_h / 2 - 22);
 title.sprite.SetZ(10);
 
-sub.image = Image.Text("Intelligence. Built In.   •   Built by Ansar Shaikh", 0.63, 0.63, 0.67, 1.0, "Inter 11");
+sub.image = Image.Text("Intelligence. Built In.", 0.63, 0.63, 0.67, 1.0, "Inter 11");
 if (!sub.image) {
-    sub.image = Image.Text("Intelligence. Built In. - Built by Ansar Shaikh", 0.63, 0.63, 0.67, 1.0);
+    sub.image = Image.Text("Intelligence. Built In.", 0.63, 0.63, 0.67, 1.0);
 }
 sub.sprite = Sprite(sub.image);
 sub.sprite.SetX(cx - sub.image.GetWidth() / 2);
