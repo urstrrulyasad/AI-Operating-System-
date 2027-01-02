@@ -315,8 +315,13 @@ class VisionMemory:
         Does NOT stop an attacker with write access to the SQLite file from
         rewriting the entire chain from row 1 unless anchors are exported off-box.
         """
+        return self._verify_audit_rows(self._audit_rows())
+
+    def _audit_rows(self) -> list[sqlite3.Row]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM audit_log ORDER BY id ASC").fetchall()
+            return conn.execute("SELECT * FROM audit_log ORDER BY id ASC").fetchall()
+
+    def _verify_audit_rows(self, rows: list[sqlite3.Row]) -> tuple[bool, int]:
         expected_prev = "0" * 64
         for r in rows:
             if r["prev_hash"] != expected_prev:
@@ -334,3 +339,25 @@ class VisionMemory:
                 return False, int(r["id"])
             expected_prev = r["entry_hash"]
         return True, len(rows)
+
+    def audit_snapshot(self, limit: int = 200) -> tuple[bool, int, list[dict[str, Any]]]:
+        """Verify and return recent entries from the exact same row snapshot.
+
+        A concurrent writer may append after this read. Those new rows belong
+        to the next snapshot and must not be presented as already verified.
+        """
+        rows = self._audit_rows()
+        valid, count = self._verify_audit_rows(rows)
+        entries = []
+        for row in reversed(rows[-max(1, min(200, limit)):]):
+            item = dict(row)
+            raw = item.pop("payload_json")
+            try:
+                item["payload"] = json.loads(raw)
+            except (ValueError, TypeError, RecursionError):
+                # A corrupt payload must not crash the status panel or expose
+                # unparsed data. It cannot be described as a valid audit.
+                valid = False
+                item["payload"] = {"error": "Malformed audit payload"}
+            entries.append(item)
+        return valid, count, entries

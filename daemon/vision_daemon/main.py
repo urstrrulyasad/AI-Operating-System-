@@ -19,7 +19,7 @@ import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -90,6 +90,32 @@ class LearningSettingsRequest(BaseModel):
 
 class SkillStatusRequest(BaseModel):
     status: str = Field(..., pattern=r"^(approved|disabled|rejected)$")
+
+
+class _SnapshotReader:
+    """One in-flight blocking read per diagnostic category.
+
+    Concurrent HUD refreshes share only a read already in progress. No
+    completed snapshot is cached; cancelled waiters cannot spawn duplicate
+    worker threads or cancel another caller's read.
+    """
+
+    def __init__(self, read: Callable[[], Any]) -> None:
+        self._read = read
+        self._pending: asyncio.Task | None = None
+
+    async def get(self) -> Any:
+        if self._pending is None or self._pending.done():
+            self._pending = asyncio.create_task(asyncio.to_thread(self._read))
+            self._pending.add_done_callback(self._finished)
+        return await asyncio.shield(self._pending)
+
+    def _finished(self, task: asyncio.Task) -> None:
+        if self._pending is task:
+            self._pending = None
+        # Retrieve exceptions even if every waiting request disconnected.
+        if not task.cancelled():
+            task.exception()
 
 
 class ConnectionManager:
@@ -169,6 +195,11 @@ def create_app(
     ws_manager = ConnectionManager()
     progress = TaskProgress()
     progress_changed = asyncio.Condition()
+    # Physical telemetry sampling and full audit rehashing can block on
+    # hardware/SQLite, so leave the inference/control event loop available.
+    stats_reader = _SnapshotReader(lambda: collect_system_stats())
+    # A verification and its recent rows share one SQLite read snapshot.
+    audit_reader = _SnapshotReader(lambda: memory.audit_snapshot(limit=200))
 
     async def emit_task_event(event: dict[str, Any]) -> None:
         async with progress_changed:
@@ -207,7 +238,7 @@ def create_app(
         while True:
             try:
                 if ws_manager.has_clients():
-                    await ws_manager.broadcast({"type": "telemetry", "stats": collect_system_stats()})
+                    await ws_manager.broadcast({"type": "telemetry", "stats": await stats_reader.get()})
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -246,6 +277,7 @@ def create_app(
             yield
         finally:
             tel_task.cancel()
+            await asyncio.gather(tel_task, return_exceptions=True)
             agent.cancel()
             if voice_tasks:
                 await asyncio.gather(*voice_tasks.values(), return_exceptions=True)
@@ -312,7 +344,7 @@ def create_app(
     @app.get("/api/status")
     async def api_status() -> dict[str, Any]:
         llm_health = await llm.health()
-        audit_ok, audit_count = memory.verify_audit_chain()
+        (audit_ok, audit_count, _entries), stats = await asyncio.gather(audit_reader.get(), stats_reader.get())
         return {
             "version": __version__,
             "model": {
@@ -328,7 +360,7 @@ def create_app(
             "tools_count": len(registry.names()),
             "audit_chain_valid": audit_ok,
             "audit_entries": audit_count,
-            "stats": collect_system_stats(),
+            "stats": stats,
         }
 
     @app.get("/api/task-progress")
@@ -392,11 +424,11 @@ def create_app(
 
     @app.get("/api/audit")
     async def api_audit(limit: int = 40) -> dict[str, Any]:
-        ok_chain, count = memory.verify_audit_chain()
+        ok_chain, count, entries = await audit_reader.get()
         return {
             "chain_valid": ok_chain,
             "total_entries": count,
-            "entries": memory.list_audit(limit=min(200, max(1, limit))),
+            "entries": entries[:min(200, max(1, limit))],
         }
 
     @app.get("/api/approvals")
