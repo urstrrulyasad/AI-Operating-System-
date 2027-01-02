@@ -47,6 +47,7 @@ logger = logging.getLogger("vision.daemon")
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB request cap
 RATE_LIMIT_PER_MIN = 60
+MAX_PENDING_PROMPTS = 4  # one running plus queued work, across all entry points
 ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
@@ -186,6 +187,7 @@ def create_app(
     allowed_origins = _allowed_origins(cfg)
     rate_buckets: deque[float] = deque()
     voice_tasks: dict[str, asyncio.Task] = {}
+    pending_prompts: set[asyncio.Task] = set()
 
     memory = VisionMemory(cfg.data_dir / "vision.db")
     safety = SafetyGate(cfg.policy.file, confirm_timeout_seconds=cfg.policy.confirm_timeout_seconds)
@@ -253,6 +255,36 @@ def create_app(
     def _integrity_locked() -> bool:
         return not integrity.verified and integrity.enforced
 
+    def prompt_rejection(*, replace: bool = False) -> tuple[int, str] | None:
+        # Admit synchronously before scheduling a coroutine, so simultaneous HUD,
+        # CLI and voice requests cannot build an unbounded queue behind the agent.
+        now = time.monotonic()
+        while rate_buckets and now - rate_buckets[0] > 60:
+            rate_buckets.popleft()
+        if len(rate_buckets) >= RATE_LIMIT_PER_MIN:
+            return 429, "Rate limit exceeded."
+        # Reserve one slot for an explicit voice replacement at normal capacity.
+        if sum(not task.done() for task in pending_prompts) >= MAX_PENDING_PROMPTS + int(replace):
+            return 409, "Vision is busy. Stop current task or try again shortly."
+        return None
+
+    def start_prompt(text: str, *, session_id: str = "default", source: str = "text") -> asyncio.Task:
+        rate_buckets.append(time.monotonic())
+        task = asyncio.create_task(agent.handle_prompt(
+            text, session_id=session_id, source=source, request_generation=agent.generation,
+        ))
+        pending_prompts.add(task)
+
+        def finished(done: asyncio.Task) -> None:
+            pending_prompts.discard(done)
+            if not done.cancelled():
+                # Retrieve errors from background HUD tasks even if the HUD left.
+                if done.exception() is not None:
+                    logger.warning("Assistant task ended unexpectedly.")
+
+        task.add_done_callback(finished)
+        return task
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         memory.record_audit(
@@ -279,8 +311,8 @@ def create_app(
             tel_task.cancel()
             await asyncio.gather(tel_task, return_exceptions=True)
             agent.cancel()
-            if voice_tasks:
-                await asyncio.gather(*voice_tasks.values(), return_exceptions=True)
+            if pending_prompts:
+                await asyncio.gather(*pending_prompts, return_exceptions=True)
             try:
                 await scheduler.stop()
                 if broker is not None:
@@ -464,14 +496,12 @@ def create_app(
             )
         if body.source == "voice" and voice_status["muted"]:
             return JSONResponse(status_code=409, content={"ok": False, "reply": "Voice microphone is muted."})
-        now = time.monotonic()
-        while rate_buckets and now - rate_buckets[0] > 60.0:
-            rate_buckets.popleft()
-        if len(rate_buckets) >= RATE_LIMIT_PER_MIN:
-            return JSONResponse(status_code=429, content={"ok": False, "detail": "Rate limit exceeded."})
-        rate_buckets.append(now)
+        rejection = prompt_rejection()
+        if rejection:
+            code, detail = rejection
+            return JSONResponse(status_code=code, content={"ok": False, "detail": detail})
 
-        res = await agent.handle_prompt(body.text, session_id=body.session_id, source=body.source)
+        res = await start_prompt(body.text, session_id=body.session_id, source=body.source)
         code = 423 if res.get("integrity_failed") else 200
         return JSONResponse(status_code=code, content=res)
 
@@ -481,29 +511,23 @@ def create_app(
             raise HTTPException(423, "Sealed OS pack integrity check failed.")
         if voice_status["muted"]:
             raise HTTPException(409, "Voice microphone is muted.")
-        now = time.monotonic()
-        while rate_buckets and now - rate_buckets[0] > 60:
-            rate_buckets.popleft()
-        if len(rate_buckets) >= RATE_LIMIT_PER_MIN:
-            raise HTTPException(429, "Rate limit exceeded.")
+        rejection = prompt_rejection(replace=body.replace_current)
+        if rejection:
+            raise HTTPException(*rejection)
         outstanding = sum(not task.done() for task in voice_tasks.values())
         if outstanding >= 4:
             raise HTTPException(409, "Vision is still stopping previous work.")
-        if (agent.busy or outstanding) and not body.replace_current:
+        if (agent.busy or any(not task.done() for task in pending_prompts)) and not body.replace_current:
             raise HTTPException(409, "A task is running. Say stop current task and then your new command.")
         if body.replace_current:
             agent.cancel()
-        rate_buckets.append(now)
         for old in list(voice_tasks):
             if len(voice_tasks) < 32:
                 break
             if voice_tasks[old].done():
                 del voice_tasks[old]
         task_id = uuid.uuid4().hex
-        voice_tasks[task_id] = asyncio.create_task(
-            agent.handle_prompt(body.text, source="voice", request_generation=agent.generation),
-            name=f"vision-voice-{task_id}",
-        )
+        voice_tasks[task_id] = start_prompt(body.text, source="voice")
         return {"task_id": task_id, "state": "accepted"}
 
     @app.get("/api/voice/tasks/{task_id}")
@@ -655,14 +679,12 @@ def create_app(
                     if data.get("source") == "voice" and voice_status["muted"]:
                         await websocket.send_json({"type": "error", "message": "Voice microphone is muted."})
                         continue
-                    asyncio.create_task(
-                        agent.handle_prompt(
-                            str(data["text"])[:4000],
-                            session_id=session_id,
-                            source=str(data.get("source", "text")),
-                            request_generation=agent.generation,
-                        )
-                    )
+                    rejection = prompt_rejection()
+                    if rejection:
+                        await websocket.send_json({"type": "error", "message": rejection[1]})
+                        continue
+                    start_prompt(str(data["text"])[:4000], session_id=session_id,
+                                 source=str(data.get("source", "text")))
                 elif mtype == "approval":
                     if _integrity_locked():
                         continue
