@@ -1,0 +1,36 @@
+---
+componentName:   vision
+welcomeStyleCalamares: true
+welcomeExpandingLogo: true
+windowExpanding: normal
+windowSize: 880px,620px
+windowPlacement: center
+
+strings:
+    productName:         Vision OS
+    shortProductName:    Vision OS
+    version:             0.1
+    shortVersion:        0.1
+    versionedName:       Vision OS 0.1 (Built by Ansar Shaikh)
+    shortVersionedName:  Vision OS 0.1
+    bootloaderEntryName: Vision OS
+    productUrl:          https://github.com/urstrrulyasad/AI-Operating-System-
+    supportUrl:          https://github.com/urstrrulyasad/AI-Operating-System-/issues
+    knownIssuesUrl:      https://github.com/urstrrulyasad/AI-Operating-System-/issues
+    releaseNotesUrl:     https://github.com/urstrrulyasad/AI-Operating-System-
+
+sidebar: widget
+navigation: widget
+
+images:
+    productLogo:         "vision-logo.png"
+    productIcon:         "vision-logo.png"
+    productWelcome:      "welcome.png"
+
+slideshow:               "show.qml"
+
+style:
+   SidebarBackground:        "#0c0d14"
+   SidebarText:              "#e4e4e7"
+   SidebarTextCurrent:       "#ffffff"
+   SidebarBackgroundCurrent: "#e11d48"

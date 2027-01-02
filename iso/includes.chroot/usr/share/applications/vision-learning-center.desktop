@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Vision Learning Center
+Comment=Manage local adaptive memory, learned skills, and privacy settings
+Exec=/usr/local/bin/vision-learning-center
+Icon=/usr/share/vision-desktop/vision-logo.png
+Terminal=false
+Categories=Settings;System;
+Keywords=learning;skills;memory;privacy;adaptive;
+StartupNotify=true

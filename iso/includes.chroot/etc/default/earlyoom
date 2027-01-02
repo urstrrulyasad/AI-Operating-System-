@@ -1,0 +1,2 @@
+# Protect Wayland desktop, dock, top bar, audio, and Vision AI services from freezing under heavy memory load.
+EARLYOOM_ARGS="-r 3600 -m 5 -s 10 --avoid '(^|/)(systemd|wayfire|waybar|wf-dock|pipewire|wireplumber|vision-daemon|vision-llm|llama-server|vision-voice)$' --prefer '(^|/)(chromium|firefox|electron|node)$'"

@@ -15,6 +15,7 @@ import hmac
 import logging
 import os
 import time
+import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,19 +24,22 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
 from .agent import VisionAgent
 from .config import VisionConfig, load_config
+from .desktop_broker import DesktopBroker
 from .integrity import IntegrityReport, verify_manifest
+from .learning import LearningEngine
 from .llm_client import LlamaServerClient
 from .memory import VisionMemory
 from .pty_bridge import handle_terminal_ws
 from .safety import SafetyGate
 from .scheduler import VisionScheduler
+from .task_progress import TaskProgress
 from .tools import build_default_registry
 from .tools.system import collect_system_stats
 
@@ -43,13 +47,25 @@ logger = logging.getLogger("vision.daemon")
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB request cap
 RATE_LIMIT_PER_MIN = 60
-ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _local_transport(hostname: str | None, client_host: str | None) -> bool:
+    # Starlette's in-process test transport uses this synthetic host pair.
+    if client_host == "testclient" and hostname in ALLOWED_LOCAL_HOSTS | {"testserver", "testclient"}:
+        return True
+    return hostname in ALLOWED_LOCAL_HOSTS and client_host in ALLOWED_LOCAL_HOSTS
 
 
 class AskRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=4000)
     session_id: str = Field(default="default", min_length=1, max_length=64)
     source: str = Field(default="text", pattern=r"^(text|voice|cli)$")
+
+
+class VoiceTaskRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=4000)
+    replace_current: bool = False
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -62,6 +78,17 @@ class VoiceEventRequest(BaseModel):
     state: str = Field(..., max_length=32)
     transcript: str | None = Field(default=None, max_length=2000)
     message: str | None = Field(default=None, max_length=500)
+    audio_available: bool | None = None
+
+
+class LearningSettingsRequest(BaseModel):
+    enabled: bool | None = None
+    retention_days: int | None = Field(default=None, ge=1, le=365)
+    idle_learning: bool | None = None
+
+
+class SkillStatusRequest(BaseModel):
+    status: str = Field(..., pattern=r"^(approved|disabled|rejected)$")
 
 
 class ConnectionManager:
@@ -78,9 +105,11 @@ class ConnectionManager:
     def has_clients(self) -> bool:
         return bool(self._clients)
 
-    async def broadcast(self, event: dict[str, Any]) -> None:
+    async def broadcast(self, event: dict[str, Any], *, session_id: str | None = None) -> None:
         dead: list[WebSocket] = []
-        for ws in list(self._clients):
+        for ws, owner in list(self._clients.items()):
+            if session_id is not None and owner != session_id:
+                continue
             try:
                 await ws.send_json(event)
             except Exception:
@@ -110,6 +139,7 @@ def create_app(
     *,
     llm_client: LlamaServerClient | None = None,
     integrity_report: IntegrityReport | None = None,
+    desktop_executor=None,
 ) -> FastAPI:
     cfg = config or load_config()
     integrity = integrity_report or verify_manifest(
@@ -119,25 +149,48 @@ def create_app(
     api_token = os.environ.get("VISION_API_TOKEN", "").strip()
     allowed_origins = _allowed_origins(cfg)
     rate_buckets: deque[float] = deque()
+    voice_tasks: dict[str, asyncio.Task] = {}
 
     memory = VisionMemory(cfg.data_dir / "vision.db")
     safety = SafetyGate(cfg.policy.file, confirm_timeout_seconds=cfg.policy.confirm_timeout_seconds)
     registry = build_default_registry()
+    learning = LearningEngine(cfg.data_dir / "learning.sqlite", registry, safety)
     llm = llm_client or LlamaServerClient(cfg)
     ws_manager = ConnectionManager()
+    progress = TaskProgress()
+    progress_changed = asyncio.Condition()
+
+    async def emit_task_event(event: dict[str, Any]) -> None:
+        async with progress_changed:
+            before = progress.state
+            progress.observe(event)
+            if progress.state != before:
+                progress_changed.notify_all()
+        # Integrity/telemetry are global system signals. Task contents and approvals
+        # must only go to the originating conversation.
+        await ws_manager.broadcast(event, session_id=str(event.get("session_id", "default")))
+    mute_marker = cfg.data_dir / "voice-muted"
     voice_status: dict[str, Any] = {
         "enabled": cfg.voice.enabled,
         "state": "idle",
+        "message": None,
         "wake_word": cfg.voice.wake_word,
-        "audio_available": True,
-        "muted": False,
+        "audio_available": False,
+        "muted": mute_marker.exists() or mute_marker.is_symlink(),
     }
 
     async def _on_reminder(rem: dict[str, Any]) -> None:
         await ws_manager.broadcast({"type": "reminder", "reminder": rem})
 
-    scheduler = VisionScheduler(memory, _on_reminder)
-    agent = VisionAgent(cfg, llm, registry, safety, memory, integrity, ws_manager.broadcast)
+    async def _on_idle_learning() -> None:
+        if learning.get_settings().get("idle_learning"):
+            learning.prune_expired()
+            learning.discover_skill_candidates(min_repeats=2)
+
+    scheduler = VisionScheduler(memory, _on_reminder, on_idle_learning=_on_idle_learning)
+    broker = DesktopBroker() if os.environ.get("VISION_SERVICE_MODE") == "1" and desktop_executor is None else None
+    agent = VisionAgent(cfg, llm, registry, safety, memory, integrity, emit_task_event,
+                        learning=learning, desktop_executor=desktop_executor or (broker.execute if broker else None))
 
     async def _telemetry_loop() -> None:
         while True:
@@ -171,13 +224,23 @@ def create_app(
             },
             decision="started" if integrity.verified else "integrity_failed",
         )
+        if broker is not None and integrity.verified:
+            try:
+                await broker.start()
+            except OSError:
+                logger.exception("Desktop broker startup failed; desktop actions unavailable")
         scheduler.start()
         tel_task = asyncio.create_task(_telemetry_loop(), name="vision-telemetry")
         try:
             yield
         finally:
             tel_task.cancel()
+            agent.cancel()
+            if voice_tasks:
+                await asyncio.gather(*voice_tasks.values(), return_exceptions=True)
             await scheduler.stop()
+            if broker is not None:
+                await broker.close()
 
     docs_enabled = not cfg.integrity.enforce
     app = FastAPI(
@@ -198,7 +261,7 @@ def create_app(
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
         client_host = request.client.host if request.client else ""
-        if client_host and client_host not in ALLOWED_LOCAL_HOSTS:
+        if not _local_transport(request.url.hostname, client_host):
             return JSONResponse(status_code=403, content={"detail": "Localhost access only."})
 
         origin = request.headers.get("origin")
@@ -257,6 +320,49 @@ def create_app(
             "stats": collect_system_stats(),
         }
 
+    @app.get("/api/task-progress")
+    async def api_task_progress() -> dict[str, Any]:
+        # The native bar needs only lifecycle state, not the user's task text.
+        return {"state": progress.state}
+
+    @app.get("/api/task-status-stream")
+    async def api_task_status_stream(request: Request) -> StreamingResponse:
+        # The native top bar sees only a small global lifecycle signal. No
+        # request, tool names, step counts, inference values or results.
+        async def events():
+            last = None
+            while not await request.is_disconnected():
+                async with progress_changed:
+                    if last == progress.state:
+                        try:
+                            await asyncio.wait_for(progress_changed.wait_for(lambda: last != progress.state), 15)
+                        except TimeoutError:
+                            pass
+                    state = progress.state
+                if state != last:
+                    last = state
+                    yield f"data: {state}\n\n"
+                else:
+                    yield ": heartbeat\n\n"
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    @app.post("/api/desktop/normal-mode")
+    async def api_normal_mode(request: Request) -> dict[str, Any]:
+        # This is a UI-only action, not an LLM tool or arbitrary program launch.
+        # Require the installed same-origin HUD; preserve the existing token checks.
+        if request.headers.get("origin") not in allowed_origins:
+            raise HTTPException(status_code=403, detail="Switch modes from the local Vision HUD or desktop bar.")
+        if _integrity_locked():
+            raise HTTPException(status_code=423, detail="Use the native desktop bar to switch modes.")
+        executor = desktop_executor or (broker.execute if broker else None)
+        if executor is None:
+            raise HTTPException(status_code=503, detail="Native desktop unavailable. Use the desktop bar or Super+N.")
+        result = await executor("desktop_normal_mode", {})
+        if not result.get("ok"):
+            raise HTTPException(status_code=503, detail="Could not minimize the HUD. Use Super+N or the desktop bar.")
+        return {"ok": True}
+
     @app.get("/api/verify")
     async def api_verify() -> dict[str, Any]:
         return integrity.to_dict()
@@ -309,7 +415,9 @@ def create_app(
                 status_code=423,
                 content={"ok": False, "integrity_failed": True, "reply": "Sealed OS pack integrity check failed."},
             )
-        now = time.time()
+        if body.source == "voice" and voice_status["muted"]:
+            return JSONResponse(status_code=409, content={"ok": False, "reply": "Voice microphone is muted."})
+        now = time.monotonic()
         while rate_buckets and now - rate_buckets[0] > 60.0:
             rate_buckets.popleft()
         if len(rate_buckets) >= RATE_LIMIT_PER_MIN:
@@ -320,26 +428,150 @@ def create_app(
         code = 423 if res.get("integrity_failed") else 200
         return JSONResponse(status_code=code, content=res)
 
+    @app.post("/api/voice/tasks", status_code=202)
+    async def submit_voice_task(body: VoiceTaskRequest) -> dict[str, Any]:
+        if _integrity_locked():
+            raise HTTPException(423, "Sealed OS pack integrity check failed.")
+        if voice_status["muted"]:
+            raise HTTPException(409, "Voice microphone is muted.")
+        now = time.monotonic()
+        while rate_buckets and now - rate_buckets[0] > 60:
+            rate_buckets.popleft()
+        if len(rate_buckets) >= RATE_LIMIT_PER_MIN:
+            raise HTTPException(429, "Rate limit exceeded.")
+        outstanding = sum(not task.done() for task in voice_tasks.values())
+        if outstanding >= 4:
+            raise HTTPException(409, "Vision is still stopping previous work.")
+        if (agent.busy or outstanding) and not body.replace_current:
+            raise HTTPException(409, "A task is running. Say stop current task and then your new command.")
+        if body.replace_current:
+            agent.cancel()
+        rate_buckets.append(now)
+        for old in list(voice_tasks):
+            if len(voice_tasks) < 32:
+                break
+            if voice_tasks[old].done():
+                del voice_tasks[old]
+        task_id = uuid.uuid4().hex
+        voice_tasks[task_id] = asyncio.create_task(
+            agent.handle_prompt(body.text, source="voice", request_generation=agent.generation),
+            name=f"vision-voice-{task_id}",
+        )
+        return {"task_id": task_id, "state": "accepted"}
+
+    @app.get("/api/voice/tasks/{task_id}")
+    async def get_voice_task(task_id: str) -> dict[str, Any]:
+        if _integrity_locked():
+            raise HTTPException(423, "Sealed OS pack integrity check failed.")
+        if voice_status["muted"]:
+            raise HTTPException(409, "Voice microphone is muted.")
+        task = voice_tasks.get(task_id)
+        if task is None:
+            raise HTTPException(404, "Voice task no longer available.")
+        if not task.done():
+            return {"state": "running"}
+        try:
+            result = task.result()
+        except (Exception, asyncio.CancelledError):
+            result = {"ok": False, "reply": "Task ended unexpectedly.", "task_status": "failed"}
+        return {"state": "finished", "result": result}
+
     @app.post("/api/cancel")
     async def api_cancel() -> dict[str, Any]:
         agent.cancel()
         return {"ok": True}
 
+    # --- Adaptive Learning Center API (strictly separated from audit_log & sealed pack) ---
+    @app.get("/api/learning/status")
+    async def api_learning_status() -> dict[str, Any]:
+        return learning.get_metrics()
+
+    @app.post("/api/learning/settings")
+    async def api_learning_settings(body: LearningSettingsRequest) -> dict[str, Any]:
+        updated = learning.update_settings(
+            enabled=body.enabled,
+            retention_days=body.retention_days,
+            idle_learning=body.idle_learning,
+        )
+        return {"ok": True, "settings": updated}
+
+    @app.get("/api/learning/preferences")
+    async def api_learning_preferences(q: str = "") -> dict[str, Any]:
+        return {"preferences": learning.search_preferences(q)}
+
+    @app.delete("/api/learning/preferences/{key}")
+    async def api_learning_delete_preference(key: str) -> dict[str, Any]:
+        return {"ok": learning.delete_preference(key) > 0}
+
+    @app.get("/api/learning/skills")
+    async def api_learning_skills() -> dict[str, Any]:
+        return {"skills": learning.list_skills()}
+
+    @app.post("/api/learning/skills/{skill_id}/status")
+    async def api_learning_skill_status(skill_id: str, body: SkillStatusRequest) -> dict[str, Any]:
+        ok = learning.set_skill_status(skill_id, body.status)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Skill not found or integrity verification failed.")
+        memory.record_audit("learning_skill_status", {"skill_id": skill_id, "status": body.status}, decision=body.status)
+        return {"ok": True}
+
+    @app.post("/api/learning/skills/{skill_id}/rollback")
+    async def api_learning_skill_rollback(skill_id: str) -> dict[str, Any]:
+        if not learning.rollback_skill(skill_id):
+            raise HTTPException(status_code=404, detail="Skill not found.")
+        return {"ok": True}
+
+    @app.delete("/api/learning/skills/{skill_id}")
+    async def api_learning_skill_delete(skill_id: str) -> dict[str, Any]:
+        if not learning.delete_skill(skill_id):
+            raise HTTPException(status_code=404, detail="Skill not found.")
+        return {"ok": True}
+
+    @app.post("/api/learning/discover")
+    async def api_learning_discover() -> dict[str, Any]:
+        return {"created": learning.discover_skill_candidates(min_repeats=2)}
+
+    @app.get("/api/learning/export")
+    async def api_learning_export() -> dict[str, Any]:
+        return learning.export_user_data()
+
+    @app.post("/api/learning/wipe")
+    async def api_learning_wipe() -> dict[str, Any]:
+        counts = learning.wipe_user_data()
+        memory.record_audit("learning_wiped", counts, decision="user_requested")
+        return {"ok": True, "deleted": counts}
+
+    @app.get("/api/agents")
+    async def api_agents() -> dict[str, Any]:
+        agents_list = [a.to_dict() for a in agent.specialists.refresh()]
+        return {"count": len(agents_list), "agents": agents_list}
+
+    @app.get("/api/voice/control")
+    async def api_voice_control() -> dict[str, bool]:
+        return {"muted": bool(voice_status["muted"]) or _integrity_locked()}
+
     @app.post("/api/voice/event")
     async def api_voice_event(body: VoiceEventRequest) -> dict[str, Any]:
-        voice_status["state"] = body.state
-        if body.state == "audio_unavailable":
+        state = "muted" if voice_status["muted"] else body.state
+        voice_status["state"] = state
+        voice_status["message"] = None if voice_status["muted"] else body.message
+        if body.audio_available is not None:
+            voice_status["audio_available"] = body.audio_available
+        elif body.state == "audio_unavailable":
             voice_status["audio_available"] = False
         await ws_manager.broadcast(
-            {"type": "voice_state", "state": body.state, "transcript": body.transcript, "message": body.message}
+            {"type": "voice_state", "state": state, "transcript": body.transcript,
+             "message": voice_status["message"], "audio_available": voice_status["audio_available"],
+             "muted": voice_status["muted"]}
         )
-        if body.state in {"listening", "thinking", "speaking", "idle"}:
-            await ws_manager.broadcast({"type": "state", "state": body.state})
+        # Voice capture/recognition is independent of the agent task lifecycle.
+        # A wake scan must not reset an unrelated text request to idle.
         return {"ok": True}
 
     @app.websocket("/ws")
     async def ws_endpoint(websocket: WebSocket) -> None:
-        if not _origin_ok(websocket.headers.get("origin"), allowed_origins):
+        if (not _local_transport(websocket.url.hostname, websocket.client.host if websocket.client else None)
+                or not _origin_ok(websocket.headers.get("origin"), allowed_origins)):
             await websocket.close(code=1008)
             return
         if api_token and not _require_token_ok(websocket.query_params.get("token")):
@@ -360,6 +592,7 @@ def create_app(
                     "voice": voice_status,
                     "hud_theme": cfg.hud.theme,
                     "pending_approvals": safety.list_pending(session_id=session_id),
+                    "task_progress": progress.snapshot(session_id),
                 }
             )
             while True:
@@ -369,11 +602,15 @@ def create_app(
                     if _integrity_locked():
                         await websocket.send_json({"type": "integrity_alert", "report": integrity.to_dict()})
                         continue
+                    if data.get("source") == "voice" and voice_status["muted"]:
+                        await websocket.send_json({"type": "error", "message": "Voice microphone is muted."})
+                        continue
                     asyncio.create_task(
                         agent.handle_prompt(
                             str(data["text"])[:4000],
                             session_id=session_id,
                             source=str(data.get("source", "text")),
+                            request_generation=agent.generation,
                         )
                     )
                 elif mtype == "approval":
@@ -388,9 +625,28 @@ def create_app(
                 elif mtype == "cancel":
                     agent.cancel()
                 elif mtype == "voice_mute":
-                    voice_status["muted"] = bool(data.get("muted", False))
+                    requested = data.get("muted")
+                    if not isinstance(requested, bool):
+                        continue
+                    try:
+                        if requested:
+                            # Create without following an existing symbolic link.
+                            try:
+                                mute_marker.touch(mode=0o600, exist_ok=False)
+                            except FileExistsError:
+                                pass
+                        else:
+                            mute_marker.unlink(missing_ok=True)
+                        voice_status["muted"] = requested
+                    except OSError:
+                        # Fail closed even if persistence is unavailable.
+                        voice_status["muted"] = True
+                        await websocket.send_json({"type": "error", "message": "Could not persist microphone privacy setting."})
+                    voice_status["state"] = "muted" if voice_status["muted"] else "idle"
+                    voice_status["message"] = None
                     await ws_manager.broadcast(
-                        {"type": "voice_state", "state": "muted" if voice_status["muted"] else "idle", "muted": voice_status["muted"]}
+                        {"type": "voice_state", "state": voice_status["state"], "muted": voice_status["muted"],
+                         "audio_available": voice_status["audio_available"]}
                     )
         except WebSocketDisconnect:
             ws_manager.disconnect(websocket)
@@ -401,7 +657,8 @@ def create_app(
 
     @app.websocket("/ws/terminal")
     async def ws_terminal(websocket: WebSocket) -> None:
-        if not _origin_ok(websocket.headers.get("origin"), allowed_origins):
+        if (not _local_transport(websocket.url.hostname, websocket.client.host if websocket.client else None)
+                or not _origin_ok(websocket.headers.get("origin"), allowed_origins)):
             await websocket.close(code=1008)
             return
         if api_token and not _require_token_ok(websocket.query_params.get("token")):

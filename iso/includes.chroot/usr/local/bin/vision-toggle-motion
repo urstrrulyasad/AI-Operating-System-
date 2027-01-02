@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Vision OS — Toggle Reduced-Motion mode for low-end / older hardware.
+# Usage: vision-toggle-motion [on|off|toggle]
+CFG="${HOME}/.config/wayfire.ini"
+MODE="${1:-toggle}"
+
+if [[ ! -f "${CFG}" ]]; then
+  echo "wayfire.ini not found at ${CFG}" >&2
+  exit 1
+fi
+
+current="$(awk '/^\[animate\]/{f=1;next} /^\[/{f=0} f && /^duration = /{print $3; exit}' "${CFG}" || echo 280)"
+if [[ "${MODE}" == "toggle" ]]; then
+  if [[ "${current}" == "0" ]]; then
+    MODE="off"
+  else
+    MODE="on"
+  fi
+fi
+
+if [[ "${MODE}" == "on" ]]; then
+  sed -i -E '/^\[animate\]/,/^\[/{s/^duration = [0-9]+/duration = 0/; s/^startup_duration = [0-9]+/startup_duration = 0/}' "${CFG}"
+  sed -i -E '/^\[blur\]/,/^\[/{s/^kawase_passes = [0-9]+/kawase_passes = 0/}' "${CFG}"
+  echo "Reduced motion ENABLED (0ms animations, blur disabled)."
+else
+  sed -i -E '/^\[animate\]/,/^\[/{s/^duration = [0-9]+/duration = 280/; s/^startup_duration = [0-9]+/startup_duration = 550/}' "${CFG}"
+  sed -i -E '/^\[blur\]/,/^\[/{s/^kawase_passes = [0-9]+/kawase_passes = 2/}' "${CFG}"
+  echo "Reduced motion DISABLED (smooth Wayfire animations & blur restored)."
+fi

@@ -38,7 +38,9 @@ def test_100_end_to_end_workflows(tmp_path: Path) -> None:
     cfg = load_config()
     llm = _ScriptedLLM()
     report = IntegrityReport(True, True, "manifest.sha256", "a" * 64, 7, model_sha256_short="abc123def456")
-    app = create_app(cfg, llm_client=llm, integrity_report=report)
+    async def fake_desktop(operation, arguments):
+        return {"ok": True, "delivered": True}
+    app = create_app(cfg, llm_client=llm, integrity_report=report, desktop_executor=fake_desktop)
 
     work_dir = tmp_path / "home"
     work_dir.mkdir()
@@ -139,14 +141,14 @@ def test_100_end_to_end_workflows(tmp_path: Path) -> None:
     saw_rate_limit = False
 
     for batch_idx, batch in enumerate((workflows[:55], workflows[55:])):
-        app_b = create_app(cfg, llm_client=llm, integrity_report=report)
+        app_b = create_app(cfg, llm_client=llm, integrity_report=report, desktop_executor=fake_desktop)
         with TestClient(app_b) as client:
             for name, plan, expect in batch:
                 llm.set_plan(plan)
                 resp = client.post("/api/ask", json={"text": name, "session_id": "e2e"})
                 assert resp.status_code == 200
                 data = resp.json()
-                assert data["ok"] is True
+                assert data["ok"] is (expect in {"ok", "multi", "reply"}), f"{name}: {data}"
                 steps = data.get("steps", [])
                 if expect == "ok":
                     assert len(steps) >= 1 and steps[0]["status"] == "ok", f"{name}: {steps}"

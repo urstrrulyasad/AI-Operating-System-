@@ -49,7 +49,7 @@ def test_agent_runs_safe_tool_and_replies(tmp_path: Path) -> None:
         assert status["model"]["locked"] is True
         assert status["integrity"]["verified"] is True
 
-        res = client.post("/api/ask", json={"text": "check ram"}).json()
+        res = client.post("/api/ask", json={"text": "give me a quick health report of my computer"}).json()
         assert res["ok"] is True
         assert res["reply"] == "RAM usage looks healthy."
         assert res["steps"][0]["tool"] == "system_stats"

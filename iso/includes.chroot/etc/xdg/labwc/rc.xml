@@ -8,7 +8,13 @@
     <default />
     <!-- Push-to-talk trigger consumed by vision-voice -->
     <keybind key="W-space">
-      <action name="Execute" command="sh -c 'mkdir -p /run/vision &amp;&amp; touch /run/vision/ptt.trigger'" />
+      <action name="Execute" command="sh -c 'touch &quot;${XDG_RUNTIME_DIR:-/tmp}/vision-ptt.trigger&quot;'" />
+    </keybind>
+    <keybind key="W-a">
+      <action name="Execute" command="xfce4-appfinder" />
+    </keybind>
+    <keybind key="W-b">
+      <action name="Execute" command="chromium" />
     </keybind>
     <keybind key="W-Return">
       <action name="Execute" command="foot" />

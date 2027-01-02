@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Wi-Fi Networks
+Comment=Find and connect to nearby wireless networks
+Exec=/usr/local/bin/vision-network
+Icon=network-wireless
+Terminal=false
+Categories=Settings;Network;
+Keywords=WiFi;Wireless;Internet;Network;
+StartupNotify=true

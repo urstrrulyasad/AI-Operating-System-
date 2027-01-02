@@ -22,7 +22,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -52,7 +52,7 @@ jobs:
       - name: Install daemon & voice dependencies
         run: |
           (cd daemon && uv sync --extra dev)
-          (cd voice && uv sync --extra dev)
+          (cd voice && uv sync --python 3.13 --extra dev --extra wake)
 
       - name: Lint Python source (ruff check)
         run: uvx ruff check daemon/vision_daemon voice/vision_voice llm/finetune || true
@@ -62,13 +62,34 @@ jobs:
           mkdir -p reports
           (cd daemon && uv run pytest -v --junitxml=../reports/daemon-junit.xml)
 
+      - name: Regression test Windows-style CRLF checkout with POSIX LF rules
+        run: |
+          tree="$RUNNER_TEMP/vision-crlf-checkout"
+          git -c core.autocrlf=true -c core.eol=crlf worktree add --detach "$tree" HEAD
+          trap 'git worktree remove --force "$tree"' EXIT
+          python "$tree/scripts/check_posix_line_endings.py"
+          "$GITHUB_WORKSPACE/daemon/.venv/bin/python" -m pytest -q \
+            "$tree/daemon/tests/test_app_discovery.py"::test_vision_store_and_control_center_syntax_and_validators \
+            "$tree/daemon/tests/test_boot_logo.py"::test_plymouth_vision_theme_files_and_lf \
+            "$tree/daemon/tests/test_desktop_modes.py"::test_native_normal_switch_preserves_apps_and_persists \
+            "$tree/daemon/tests/test_learning.py"::test_learning_api_endpoints_and_ui_syntax
+
       - name: Run LLM layer tests & validate 520-case eval schema
         run: |
           PYTHONPATH=. daemon/.venv/bin/python -m pytest llm/tests -v --junitxml=reports/llm-junit.xml
           PYTHONPATH=. daemon/.venv/bin/python llm/finetune/eval_model.py --validate-data llm/finetune/eval_500_cases.jsonl
 
-      - name: Run voice layer tests
-        run: (cd voice && uv run pytest -v --junitxml=../reports/voice-junit.xml)
+      - name: Run voice layer tests (including native offline keyword spotter)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq espeak-ng flite
+          command -v espeak-ng
+          (cd voice && uv run --python 3.13 --extra dev --extra wake python -c 'import pocketsphinx' && uv run --python 3.13 --extra dev --extra wake pytest -v --junitxml=../reports/voice-junit.xml)
+
+      - name: Verify native Wi-Fi bindings and connection profiles
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-gi gir1.2-gtk-3.0 gir1.2-nm-1.0
+          /usr/bin/python3 iso/includes.chroot/usr/local/bin/vision-network --check-dependencies
 
       - name: Build HUD & run TypeScript validation
         run: |
@@ -83,6 +104,7 @@ jobs:
             bash -n "$f"
             ! grep -q $'\r' "$f"
           done
+          sh -n iso/includes.chroot/usr/local/bin/vision-mode
           bash -n iso/includes.chroot/etc/xdg/labwc/autostart
 
       - name: Validate ISO reconstruction round-trip test

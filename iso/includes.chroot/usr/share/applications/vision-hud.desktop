@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Vision AI HUD
+Comment=Launch the offline Vision OS AI Assistant (Built by Ansar Shaikh)
+Exec=/usr/local/lib/vision/launch-hud.sh
+Icon=/usr/share/vision-desktop/vision-logo.png
+Terminal=false
+Categories=System;Utility;
+StartupNotify=true

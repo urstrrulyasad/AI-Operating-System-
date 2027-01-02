@@ -17,7 +17,7 @@ export function useVisionWS() {
   const [connected, setConnected] = useState(false);
   const [agentState, setAgentState] = useState<AgentState>('idle');
   const [activeTool, setActiveTool] = useState<string | null>(null);
-  const [modelId, setModelId] = useState('vision-default-qwen2.5-1.5b-q4_k_m');
+  const [modelId, setModelId] = useState('Vision Core Engine');
   const [llmOnline, setLlmOnline] = useState(false);
   const [tokensPerSec, setTokensPerSec] = useState(0);
   const [integrity, setIntegrity] = useState<IntegrityReport | null>(null);
@@ -25,7 +25,7 @@ export function useVisionWS() {
     enabled: true,
     state: 'idle',
     wake_word: 'hey vision',
-    audio_available: true,
+    audio_available: false,
     muted: false,
   });
   const [stats, setStats] = useState<SystemStats | null>(null);
@@ -33,7 +33,7 @@ export function useVisionWS() {
     {
       id: 'boot',
       role: 'system',
-      text: 'Vision OS online. Sealed local model pack verified and ready.',
+      text: 'Connecting to Vision Core.',
       ts: Date.now(),
     },
   ]);
@@ -41,8 +41,9 @@ export function useVisionWS() {
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [auditValid, setAuditValid] = useState(true);
-  const [theme, setTheme] = useState<HudTheme>('vision-crimson');
+  const [theme, setTheme] = useState<HudTheme>('jarvis-cyan');
   const [liveSteps, setLiveSteps] = useState<ToolStep[]>([]);
+  const [taskOutcome, setTaskOutcome] = useState('idle');
 
   const refreshSidePanels = useCallback(async () => {
     try {
@@ -53,7 +54,7 @@ export function useVisionWS() {
       ]);
       if (statusRes.ok) {
         const s = await statusRes.json();
-        setModelId(s.model.id);
+        setModelId('Vision Core Engine');
         setLlmOnline(Boolean(s.model.online));
         setIntegrity(s.integrity);
         setVoice(s.voice);
@@ -94,11 +95,23 @@ export function useVisionWS() {
           const msg = JSON.parse(ev.data);
           switch (msg.type) {
             case 'hello':
-              setModelId(msg.model_id);
+              setModelId('Vision Core Engine');
               setIntegrity(msg.integrity);
               setVoice(msg.voice);
               if (msg.hud_theme === 'jarvis-cyan' || msg.hud_theme === 'vision-crimson') {
                 setTheme(msg.hud_theme);
+              }
+              if (msg.task_progress && typeof msg.task_progress === 'object') {
+                const p = msg.task_progress;
+                setAgentState(p.state || 'idle');
+                setActiveTool(p.tool || null);
+                setTaskOutcome(p.outcome || 'idle');
+                setLiveSteps(Array.isArray(p.steps) ? p.steps : []);
+                if (Number(p.tokens_per_sec) > 0) setTokensPerSec(Number(p.tokens_per_sec));
+                setMessages([
+                  ...(p.request ? [{id:'restored-request',role:'user' as const,text:String(p.request),ts:Number(p.started_at||0)*1000}] : []),
+                  ...(p.reply ? [{id:'restored-reply',role:'assistant' as const,text:String(p.reply),ts:Number(p.finished_at||0)*1000}] : []),
+                ]);
               }
               if (Array.isArray(msg.pending_approvals)) {
                 setApprovals(msg.pending_approvals);
@@ -115,14 +128,15 @@ export function useVisionWS() {
               setVoice((prev) => ({
                 ...prev,
                 state: msg.state ?? prev.state,
+                message: typeof msg.message === 'string' ? msg.message : null,
                 muted: typeof msg.muted === 'boolean' ? msg.muted : prev.muted,
-                audio_available: msg.state === 'audio_unavailable' ? false : prev.audio_available,
+                audio_available: typeof msg.audio_available === 'boolean' ? msg.audio_available : msg.state === 'audio_unavailable' ? false : prev.audio_available,
               }));
               break;
             case 'user_message':
               setLiveSteps([]);
-              setMessages((prev) => [
-                ...prev,
+              setTaskOutcome('running');
+              setMessages((prev) => [...prev.slice(-99),
                 {
                   id: `u-${Date.now()}-${Math.random()}`,
                   role: 'user',
@@ -133,12 +147,12 @@ export function useVisionWS() {
               ]);
               break;
             case 'tool_event':
-              setLiveSteps((prev) => [...prev, msg.event as ToolStep]);
+              setLiveSteps((prev) => [...prev.slice(-23), msg.event as ToolStep]);
               break;
             case 'reply':
-              setTokensPerSec(Number(msg.tokens_per_sec || 0));
-              setMessages((prev) => [
-                ...prev,
+              setTaskOutcome(String(msg.task_status || 'answered'));
+              if (Number(msg.tokens_per_sec) > 0) setTokensPerSec(Number(msg.tokens_per_sec));
+              setMessages((prev) => [...prev.slice(-99),
                 {
                   id: `a-${Date.now()}-${Math.random()}`,
                   role: 'assistant',
@@ -148,7 +162,7 @@ export function useVisionWS() {
                   ts: Date.now(),
                 },
               ]);
-              setLiveSteps([]);
+              // Retain the completed steps until the next request.
               refreshSidePanels();
               break;
             case 'approval_request':
@@ -158,8 +172,7 @@ export function useVisionWS() {
               setApprovals((prev) => prev.filter((a) => a.approval_id !== msg.approval_id));
               break;
             case 'reminder':
-              setMessages((prev) => [
-                ...prev,
+              setMessages((prev) => [...prev.slice(-99),
                 {
                   id: `rem-${Date.now()}`,
                   role: 'system',
@@ -171,8 +184,7 @@ export function useVisionWS() {
               break;
             case 'integrity_alert':
               setIntegrity(msg.report);
-              setMessages((prev) => [
-                ...prev,
+              setMessages((prev) => [...prev.slice(-99),
                 {
                   id: `int-${Date.now()}`,
                   role: 'system',
@@ -182,8 +194,7 @@ export function useVisionWS() {
               ]);
               break;
             case 'error':
-              setMessages((prev) => [
-                ...prev,
+              setMessages((prev) => [...prev.slice(-99),
                 { id: `err-${Date.now()}`, role: 'system', text: msg.message, ts: Date.now() },
               ]);
               break;
@@ -248,14 +259,10 @@ export function useVisionWS() {
   }, []);
 
   const toggleMute = useCallback(() => {
-    setVoice((prev) => {
-      const next = !prev.muted;
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: 'voice_mute', muted: next }));
-      }
-      return { ...prev, muted: next };
-    });
-  }, []);
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'voice_mute', muted: !voice.muted }));
+    }
+  }, [voice.muted]);
 
   return {
     connected,
@@ -269,6 +276,7 @@ export function useVisionWS() {
     stats,
     messages,
     liveSteps,
+    taskOutcome,
     approvals,
     reminders,
     audit,

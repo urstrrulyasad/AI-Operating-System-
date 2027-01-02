@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Install Vision OS
+Comment=Permanently install Vision OS (Built by Ansar Shaikh) to your drive
+Exec=/usr/local/bin/vision-installer
+Icon=/usr/share/vision-desktop/vision-logo.png
+Terminal=false
+Categories=System;
+StartupNotify=true
