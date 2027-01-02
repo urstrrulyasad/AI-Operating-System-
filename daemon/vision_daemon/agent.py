@@ -833,6 +833,12 @@ class VisionAgent:
                 final_reply = ("Task stopped. Actions already started or completed were not undone."
                                if completed else "Task stopped.")
                 self.memory.record_audit("task_cancelled", {"workflow_id": workflow_id}, decision="cancelled")
+            # Stop prevents later steps; it cannot recall a submitted action.
+            # Preserve the missing receipt even when cancellation replaces the error.
+            outcome_unknown = any((step.get("result") or {}).get("outcome_unknown") is True
+                                  for step in failed_steps)
+            if outcome_unknown:
+                final_reply += " The desktop action may have run. Check before retrying."
             if task_failed:
                 last_tps = 0.0
                 last_timing = None
@@ -847,6 +853,8 @@ class VisionAgent:
                 "task_status": task_status,
                 "agent": specialist.to_dict(),
             }
+            if outcome_unknown:
+                reply_event["outcome_unknown"] = True
             await emit(reply_event)
             await emit({"type": "state", "state": "idle"})
             result_payload: dict[str, Any] = {
@@ -858,4 +866,6 @@ class VisionAgent:
                 "task_status": task_status,
                 "agent": specialist.to_dict(),
             }
+            if outcome_unknown:
+                result_payload["outcome_unknown"] = True
             return result_payload

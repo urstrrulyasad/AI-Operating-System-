@@ -9,6 +9,7 @@ interface Props {
   liveSteps: ToolStep[]; audit: AuditEntry[]; stats: SystemStats | null; integrity: IntegrityReport | null;
   inferenceProgress?: InferenceProgress | null;
   inferenceTiming?: InferenceTiming | null;
+  receiptWarning?: boolean; onDismissReceiptWarning?: () => void;
   messages: ChatEntry[]; tokensPerSec: number; llmOnline: boolean; compact: boolean;
   onOpenDesktop: () => void; modeSwitching?: boolean; modeError?: string; taskOutcome?: string;
   onToggleCompact: () => void; onToggleMute: () => void; onOpenTerminal: () => void;
@@ -123,6 +124,10 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
         <div className="core-label"><span className={ready?'live-dot':'offline-dot'}/>{!p.connected?'MIC STATUS UNKNOWN':p.voice.muted?'MICROPHONE PAUSED':ready?'VOICE AVAILABLE':p.voice.state==='mic_overloaded'?'MIC INPUT OVERLOADED':'VOICE NOT READY'}</div>
         <Core active={active}/>
         <div className="core-status" role="status"><h1>{label}</h1><p>{!p.connected?'Reconnecting automatically. Use Super+N to switch to Desktop.':progress?progress.receiving?'Receiving model output':'Waiting for model output':p.activeTool?`${readable(p.activeTool)} in progress`:busy?'Processing your request':outcomeGuidance?'Check the active application for the result, or enter another command.':ready?'Say “Hey Vision” or enter a command.':'Enter a command or check voice settings.'}</p>{progress&&<p aria-hidden="true" data-testid="inference-elapsed">{progress.elapsedSeconds}s elapsed</p>}</div>
+        {p.connected && p.receiptWarning && <div className="mode-error" role="alert">
+          <p>A desktop action may have run. Check the desktop before retrying.</p>
+          <button type="button" className="stop-task" onClick={p.onDismissReceiptWarning}>Dismiss notice</button>
+        </div>}
         {p.modeError&&<p role="alert" className="mode-error">{p.modeError}</p>}
         {(busy || playback) && <div className="flex gap-2">
           {busy && <button type="button" className="stop-task" onClick={p.onCancel}><Square size={13}/> Stop task</button>}

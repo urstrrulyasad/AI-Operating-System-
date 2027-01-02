@@ -118,22 +118,29 @@ class DesktopBroker:
                 self.peer = None
                 return {"ok": False, "error": "No active unlocked desktop session."}
             request_id = uuid.uuid4().hex
+            dispatched = False
             try:
                 packet = json.dumps({"id": request_id, "operation": operation, "arguments": arguments}).encode() + b"\n"
                 if len(packet) > MAX_MESSAGE:
                     return {"ok": False, "error": "Desktop request too large."}
                 writer.write(packet)
+                dispatched = True
                 await asyncio.wait_for(writer.drain(), 3)
                 raw = await asyncio.wait_for(reader.readline(), 25 if operation == "file_read" else 15)
                 data = json.loads(raw)
                 result = data.get("result")
                 if data.get("id") != request_id or not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
                     raise ValueError("invalid desktop result")
+                # This field describes the broker transport, not executor output.
+                result.pop("outcome_unknown", None)
                 return result
             except (OSError, TimeoutError, ValueError, AttributeError):
                 writer.close()
                 self.peer = None
-                return {"ok": False, "error": "Desktop task outcome could not be verified; not retried."}
+                if not dispatched:
+                    return {"ok": False, "error": "Could not send desktop request."}
+                return {"ok": False, "outcome_unknown": True,
+                        "error": "Desktop receipt missing or invalid; not retried."}
             except asyncio.CancelledError:
                 writer.close()
                 self.peer = None

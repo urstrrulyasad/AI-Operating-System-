@@ -25,6 +25,8 @@ export function useVisionWS() {
   const integrityRevision = useRef(0);
   const inferenceAllowed = useRef(false);
   const cancelled = useRef(false);
+  const noticeSession = useRef<string | null>(null);
+  const [receiptWarning, setReceiptWarning] = useState(false);
   const [inferenceProgress, setInferenceProgress] = useState<InferenceProgress | null>(null);
   const [inferenceTiming, setInferenceTiming] = useState<InferenceTiming | null>(null);
   const [connected, setConnected] = useState(false);
@@ -126,10 +128,15 @@ export function useVisionWS() {
           const msg = JSON.parse(ev.data);
           if (session.current !== ws && msg.type !== 'hello') return;
           switch (msg.type) {
-            case 'hello':
+            case 'hello': {
               if (session.current === ws || typeof msg.voice?.muted !== 'boolean'
                 || typeof msg.integrity?.verified !== 'boolean' || typeof msg.integrity.enforced !== 'boolean') return;
               window.clearTimeout(handshake);
+              // Only retain a notice across a verified handshake for the same
+              // session. Unknown/missing identity never carries it forward.
+              const owner = typeof msg.session_id === 'string' && msg.session_id ? msg.session_id : null;
+              if (!owner || noticeSession.current !== owner) setReceiptWarning(false);
+              noticeSession.current = owner;
               session.current = ws;
               setConnected(true);
               void refreshSidePanels();
@@ -159,6 +166,7 @@ export function useVisionWS() {
                 setApprovals(msg.pending_approvals);
               }
               break;
+            }
             case 'state':
               inferenceAllowed.current = !cancelled.current && ['thinking', 'executing'].includes(msg.state);
               setInferenceProgress(null);
@@ -213,6 +221,8 @@ export function useVisionWS() {
               break;
             }
             case 'reply': {
+              if (msg.outcome_unknown === true && noticeSession.current !== null
+                  && msg.session_id === noticeSession.current) setReceiptWarning(true);
               inferenceAllowed.current = false;
               setInferenceProgress(null);
               setTaskOutcome(String(msg.task_status || 'answered'));
@@ -374,6 +384,8 @@ export function useVisionWS() {
     messages,
     liveSteps,
     taskOutcome,
+    receiptWarning,
+    dismissReceiptWarning: () => setReceiptWarning(false),
     approvals,
     reminders,
     audit,
