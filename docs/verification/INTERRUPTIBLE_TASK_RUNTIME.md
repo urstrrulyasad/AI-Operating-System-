@@ -44,3 +44,10 @@ not a measured battery-life claim. The public CI preset selection is unchanged.
 
 Do not treat synthetic wake testing, fake LLM responses or the configured CPU
 limits as proof of real microphone accuracy or sustained performance.
+
+## HUD request errors
+
+The HUD explicitly displays known daemon admission and microphone errors,
+rather than silently leaving the previous response visible as if the submission
+succeeded. Unrecognized error messages receive generic guidance; no command
+is replayed automatically. A new accepted turn or session clears the notice.

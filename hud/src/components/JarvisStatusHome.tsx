@@ -10,6 +10,7 @@ interface Props {
   inferenceProgress?: InferenceProgress | null;
   inferenceTiming?: InferenceTiming | null;
   receiptWarning?: boolean; onDismissReceiptWarning?: () => void;
+  taskError?: string | null; onDismissTaskError?: () => void;
   messages: ChatEntry[]; tokensPerSec: number; llmOnline: boolean; compact: boolean;
   onOpenDesktop: () => void; modeSwitching?: boolean; modeError?: string; taskOutcome?: string;
   onToggleCompact: () => void; onToggleMute: () => void; onOpenTerminal: () => void;
@@ -127,6 +128,10 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
         {p.connected && p.receiptWarning && <div className="mode-error" role="alert">
           <p>A desktop action may have run. Check the desktop before retrying.</p>
           <button type="button" className="stop-task" onClick={p.onDismissReceiptWarning}>Dismiss notice</button>
+        </div>}
+        {p.connected && p.taskError && <div className="mode-error" role="alert">
+          <p>{p.taskError}</p>
+          <button type="button" className="stop-task" onClick={p.onDismissTaskError}>Dismiss error</button>
         </div>}
         {p.modeError&&<p role="alert" className="mode-error">{p.modeError}</p>}
         {(busy || playback) && <div className="flex gap-2">
