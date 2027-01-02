@@ -122,33 +122,64 @@ class _SnapshotReader:
 class ConnectionManager:
     def __init__(self) -> None:
         self._clients: dict[WebSocket, str] = {}
+        self._hello_ready: dict[WebSocket, asyncio.Event] = {}
 
-    async def connect(self, ws: WebSocket, session_id: str = "default") -> None:
+    async def connect(self, ws: WebSocket, session_id: str = "default",
+                      hello: Callable[[], dict[str, Any]] | None = None) -> None:
         await ws.accept()
+        # Register before taking the snapshot so concurrent task events are
+        # not lost, but don't deliver them ahead of the initial hello.
+        ready = asyncio.Event()
         self._clients[ws] = session_id
+        self._hello_ready[ws] = ready
+        try:
+            if hello is not None:
+                async with asyncio.timeout(0.1):
+                    await ws.send_json(hello())
+            ready.set()
+        except asyncio.CancelledError:
+            self.disconnect(ws)
+            raise
+        except Exception:
+            await self._drop_slow(ws)
+            raise
 
     def disconnect(self, ws: WebSocket) -> str | None:
-        return self._clients.pop(ws, None)
+        owner = self._clients.pop(ws, None)
+        ready = self._hello_ready.pop(ws, None)
+        if ready is not None:
+            ready.set()  # Wake concurrent deliveries so they skip this socket.
+        return owner
 
     def has_clients(self) -> bool:
         return bool(self._clients)
 
+    async def _drop_slow(self, ws: WebSocket) -> None:
+        if self.disconnect(ws) is None:
+            return
+        # Let a stalled HUD reconnect and request the mirrored state.
+        # Closing the socket itself must not block task execution either.
+        try:
+            async with asyncio.timeout(0.025):
+                await ws.close(code=1013)
+        except Exception:
+            pass
+
     async def broadcast(self, event: dict[str, Any], *, session_id: str | None = None) -> None:
         async def send(ws: WebSocket) -> None:
+            ready = self._hello_ready.get(ws)
+            if ready is None:
+                return
             try:
-                # Local HUD delivery must never hold the agent's task slot
-                # indefinitely. Stay below the inference progress deadline.
+                # Waiting for hello consumes the same bounded local delivery
+                # budget; a dead new HUD cannot delay generation indefinitely.
                 async with asyncio.timeout(0.1):
+                    await ready.wait()
+                    if ws not in self._clients:
+                        return
                     await ws.send_json(event)
             except Exception:
-                self.disconnect(ws)
-                # Let a stalled HUD reconnect and request the mirrored state.
-                # Closing the socket itself must not block task execution either.
-                try:
-                    async with asyncio.timeout(0.025):
-                        await ws.close(code=1013)
-                except Exception:
-                    pass
+                await self._drop_slow(ws)
 
         targets = [ws for ws, owner in list(self._clients.items())
                    if session_id is None or owner == session_id]
@@ -653,10 +684,9 @@ def create_app(
             return
 
         session_id = websocket.query_params.get("session_id", "default")[:64]
-        await ws_manager.connect(websocket, session_id=session_id)
         try:
-            await websocket.send_json(
-                {
+            await ws_manager.connect(
+                websocket, session_id=session_id, hello=lambda: {
                     "type": "hello",
                     "ask_receipts": True,
                     "version": __version__,
@@ -668,7 +698,7 @@ def create_app(
                     "hud_theme": cfg.hud.theme,
                     "pending_approvals": safety.list_pending(session_id=session_id),
                     "task_progress": progress.snapshot(session_id),
-                }
+                },
             )
             while True:
                 data = await websocket.receive_json()

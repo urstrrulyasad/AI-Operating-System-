@@ -51,3 +51,22 @@ The ISO workflow benchmarks the actual packaged model inside the built rootfs
 with networking disabled, then publishes MODEL_BENCHMARK.json with the release.
 This runner measurement is not a physical laptop benchmark. The existing
 1.5B public release preset and locally selected model are not automatically swapped.
+
+## Local HUD/daemon integration (synthetic only)
+
+With the daemon's development dependencies installed and a local Chromium
+binary available, run the opt-in browser regression from `hud/`:
+
+```bash
+VISION_TEST_PYTHON=/path/to/daemon/.venv/bin/python \
+CHROMIUM_PATH=/path/to/chromium npm run test:daemon-integration
+```
+
+The test builds the real HUD and launches a new daemon using an ephemeral
+loopback port and temporary database. Inference, telemetry and desktop actions
+use fixtures; actual model generation, microphone, native apps and installation
+are not exercised. It verifies Stop during waiting inference, reply restoration
+after reconnect, invalidation of a disconnected approval, explicit HUD approval
+with voice approval refused, and Stop inside the approval dialog. The dialog
+starts with neutral focus (Enter does not act), and Tab/Shift+Tab stay within
+its controls while it is open.
