@@ -101,3 +101,85 @@ async def test_only_uncertain_dispatch_sets_marker(monkeypatch, failure, unknown
     else:
         assert broker.peer is None
         writer.close.assert_called_once()
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_streamed_lost_receipt_hud_events_and_reconnect(tmp_path, monkeypatch, replace):
+    app, _ = create_fixture(tmp_path, [])
+    from vision_daemon.llm_client import LLMResponse
+    complete_calls = []
+
+    async def complete(messages):
+        complete_calls.append(1)
+        await app.state.agent._inference_progress({
+            "type": "inference_progress", "elapsed_ms": 1200, "chunks_received": 4
+        })
+        env = ({"type": "tool_call", "name": "app_launch", "arguments": {"app": "terminal"}}
+               if len(complete_calls) == 1 else {"type": "reply", "text": "Replacement done."})
+        return LLMResponse(env, json.dumps(env), tokens_per_sec=40)
+
+    app.state.agent.llm.complete = complete
+    broker = DesktopBroker()
+    app.state.agent.desktop_executor = broker.execute
+    monkeypatch.setattr("vision_daemon.desktop_broker.active_local_uid", lambda: 1234)
+    sent, release = Event(), Event()
+    reader, writer = MagicMock(), MagicMock()
+    writer.is_closing.return_value = reader.at_eof.return_value = False
+    writer.write.side_effect = lambda packet: sent.set()
+    writer.drain = AsyncMock()
+
+    async def lost_ack():
+        assert await asyncio.to_thread(release.wait, 3)
+        return b""
+
+    reader.readline = lost_ack
+    broker.peer = (1234, reader, writer)
+
+    # Observe the actual event callbacks through the task API, as well as
+    # the real local HUD reconnect snapshot. No native desktop is used.
+    original = app.state.agent.emit
+    events = []
+
+    async def record(event):
+        events.append(event)
+        await original(event)
+
+    app.state.agent.emit = record
+    with TestClient(app) as client:
+        old = client.post("/api/voice/tasks", json={"text": "Please complete a desktop operation"}).json()["task_id"]
+        try:
+            assert sent.wait(3)
+            if replace:
+                new = client.post("/api/voice/tasks", json={
+                    "text": "Explain something new", "replace_current": True,
+                }).json()["task_id"]
+            else:
+                assert client.post("/api/cancel").status_code == 200
+        finally:
+            release.set()
+        result = wait_finished(client, old)
+        assert result["outcome_unknown"] is True
+        assert result["task_status"] == "cancelled"
+        assert result["tokens_per_sec"] == 0
+        assert result["inference_timing"] is None
+        if replace:
+            assert wait_finished(client, new)["reply"] == "Replacement done."
+        kinds = [event["type"] for event in events]
+        replies = [event for event in events if event["type"] == "reply"]
+        assert "inference_progress" in kinds[:kinds.index("reply")]
+        assert replies[0]["text"] == result["reply"]
+        assert replies[0]["outcome_unknown"] is True
+        assert replies[0]["tokens_per_sec"] == 0
+        if replace:
+            assert len(replies) == 2
+            assert replies[1]["text"] == "Replacement done."
+            assert not replies[1].get("outcome_unknown")
+        with client.websocket_connect("/ws") as ws:
+            snapshot = ws.receive_json()["task_progress"]
+            assert snapshot["reply"] == ("Replacement done." if replace else result["reply"])
+            assert snapshot["outcome"] == ("answered" if replace else "cancelled")
+            if not replace:
+                assert snapshot["tokens_per_sec"] == 0
+                assert snapshot["inference_timing"] is None
+
+    writer.write.assert_called_once()

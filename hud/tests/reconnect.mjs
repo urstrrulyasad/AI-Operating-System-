@@ -27,7 +27,7 @@ try {
     };
     const integrity = {verified:true,enforced:true};
     const voice = {enabled:true,muted:false,state:'wake_listening',audio_available:true};
-    window.hello = {type:'hello',integrity,voice,pending_approvals:[],task_progress:{state:'idle'}};
+    window.hello = {type:'hello',session_id:'default',integrity,voice,pending_approvals:[],task_progress:{state:'idle'}};
     window.fetch = async (url, init) => {
       if (init?.method === 'POST') window.posts.push(url);
       if (url === '/api/status') {
@@ -183,9 +183,13 @@ try {
   await receive({type:'state',state:'thinking'});
   await progress(4000,20);
   assert.equal(await elapsed.count(),0,'late progress after cancel ignored');
-  await receive({type:'reply',text:'Stopped.',task_status:'cancelled',tokens_per_sec:25.1,
+  await receive({type:'reply',text:'Task stopped. The desktop action may have run. Check before retrying.',outcome_unknown:true,session_id:'default',task_status:'cancelled',tokens_per_sec:25.1,
     inference_timing:{first_content_ms:80,stream_ms:100}});
   assert.equal(await timing.count(),0,'cancelled response cannot show timing');
+  await page.getByRole('button',{name:'Workspace',exact:true}).click();
+  const notice = page.getByRole('alert').getByText('A desktop action may have run. Check the desktop before retrying.',{exact:true});
+  await notice.waitFor();
+  await page.getByRole('button',{name:'System',exact:true}).click();
   await page.getByText('No generation measured',{exact:true}).waitFor();
   await receive({type:'user_message',text:'replacement'});
   await receive({type:'state',state:'thinking'});
@@ -211,6 +215,18 @@ try {
   });
   await timing.waitFor();
   assert.equal(await timing.textContent(),'Last validated model stream: first content 180 ms · total 730 ms');
+  await notice.waitFor();
+  await page.getByRole('button',{name:'Dismiss notice'}).click();
+  await notice.waitFor({state:'hidden'});
+  await receive({type:'reply',text:'Not a real receipt marker.',session_id:'default',outcome_unknown:'true',task_status:'failed'});
+  assert.equal(await notice.count(),0);
+  await receive({type:'reply',text:'Unknown from another session.',session_id:'other',outcome_unknown:true,task_status:'failed'});
+  assert.equal(await notice.count(),0);
+
+  // A new warning can be emitted after dismissal; a different session
+  // must not inherit any memory of the previous user's receipt warning.
+  await receive({type:'reply',text:'Lost receipt again.',session_id:'default',outcome_unknown:true,task_status:'failed'});
+  await notice.waitFor();
 
   // A GUI input receipt is terminal for Vision, but not a verified task result.
   await page.getByRole('button',{name:'Workspace',exact:true}).click();
@@ -229,11 +245,13 @@ try {
   await page.evaluate(() => {
     const ws = window.links.at(-1);
     ws.open();
-    ws.receive({...window.hello,task_progress:{state:'idle',outcome:'unverified',
+    ws.receive({...window.hello,session_id:'another-session',task_progress:{state:'idle',outcome:'unverified',
       request:'Build project',reply:'Input sent. The result is not verified.'}});
   });
   await page.locator('.mission').getByText('OUTCOME UNVERIFIED',{exact:true}).waitFor();
   assert(await command.isEnabled());
+
+  await notice.waitFor({state:'hidden'});
 
   // Real pending work (e.g. an installer opened) retains its distinct status.
   await receive({type:'user_message',text:'Install VLC',source:'text'});
