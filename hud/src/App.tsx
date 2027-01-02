@@ -46,6 +46,7 @@ export const App: React.FC = () => {
         modeError={modeError}
         taskOutcome={vision.taskOutcome}
         inferenceProgress={vision.inferenceProgress}
+        inferenceTiming={vision.inferenceTiming}
         messages={vision.messages}
         tokensPerSec={vision.tokensPerSec}
         llmOnline={vision.llmOnline}

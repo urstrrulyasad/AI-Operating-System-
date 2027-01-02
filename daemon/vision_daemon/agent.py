@@ -268,6 +268,7 @@ class VisionAgent:
             session_taint: TaintSet = EMPTY_TAINT
             final_reply = ""
             last_tps = 0.0
+            last_timing: dict[str, float] | None = None
             task_failed = False
             task_pending = False
             ctx = ToolContext(config=self.config, memory=self.memory, integrity=self.integrity)
@@ -449,6 +450,10 @@ class VisionAgent:
                     msgs = _ensure_messages()
                     msgs = loop_guard.compress_task_context(msgs, redact_secrets(cleaned), steps)
                     messages = msgs
+                    # If this stream fails, don't reuse the previous stream's
+                    # timing from an earlier step within the same request.
+                    last_timing = None
+                    last_tps = 0.0
                     try:
                         llm_res = await self._interruptible(self.llm.complete(msgs))
                     except TaskInterrupted:
@@ -463,6 +468,7 @@ class VisionAgent:
                         break
 
                     last_tps = llm_res.tokens_per_sec
+                    last_timing = llm_res.stream_timing()
                     env = llm_res.envelope
                 if self._cancel_event.is_set():
                     break
@@ -795,15 +801,20 @@ class VisionAgent:
                 task_pending = False
                 completed = any(step.get("status") in {"ok", "pending"} for step in steps)
                 task_status = "cancelled"
+                last_timing = None
                 final_reply = ("Task stopped. Actions already started or completed were not undone."
                                if completed else "Task stopped.")
                 self.memory.record_audit("task_cancelled", {"workflow_id": workflow_id}, decision="cancelled")
+            if task_failed:
+                last_tps = 0.0
+                last_timing = None
             self.memory.add_message(session_id, "assistant", final_reply)
             reply_event: dict[str, Any] = {
                 "type": "reply",
                 "session_id": session_id,
                 "text": final_reply,
                 "tokens_per_sec": last_tps,
+                "inference_timing": last_timing,
                 "steps": steps,
                 "task_status": task_status,
                 "agent": specialist.to_dict(),
@@ -814,6 +825,7 @@ class VisionAgent:
                 "ok": not task_failed and not task_pending,
                 "reply": final_reply,
                 "tokens_per_sec": last_tps,
+                "inference_timing": last_timing,
                 "steps": steps,
                 "task_status": task_status,
                 "agent": specialist.to_dict(),

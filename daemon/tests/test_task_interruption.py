@@ -154,3 +154,36 @@ def test_stalled_hud_does_not_block_cancellation_or_replacement(tmp_path):
         assert replies == ["Task stopped.", "Replacement complete."]
 
     asyncio.run(run())
+
+
+def test_failed_or_cancelled_followup_does_not_reuse_prior_stream_rate(tmp_path):
+    from vision_daemon.llm_client import LLMUnavailableError
+
+    for mode in ("failed", "cancelled"):
+        app = _make_app(tmp_path / mode, [])
+        started = []
+        async def complete(messages):
+            started.append(True)
+            if len(started) == 1:
+                return LLMResponse({"type":"tool_call","name":"system_stats","arguments":{}},
+                                   "{}", 25.1, 300.0, 100.0)
+            if mode == "failed":
+                raise LLMUnavailableError("fixture failure")
+            await asyncio.sleep(30)
+            raise AssertionError("cancel must interrupt")
+        app.state.agent.llm.complete = complete
+        with TestClient(app) as client:
+            response = client.post("/api/voice/tasks", json={"text":"Explain this unusual topic in detail."})
+            assert response.status_code == 202
+            key = response.json()["task_id"]
+            if mode == "cancelled":
+                deadline = time.monotonic() + 3
+                while len(started) < 2 and time.monotonic() < deadline:
+                    time.sleep(.02)
+                assert len(started) == 2
+                assert client.post("/api/cancel").status_code == 200
+            result = wait_finished(client, key)
+            assert len(started) == 2
+            assert result["task_status"] == ("partial" if mode == "failed" else "cancelled")
+            assert result["inference_timing"] is None
+            assert result["tokens_per_sec"] == 0.0
