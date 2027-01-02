@@ -77,7 +77,11 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
   const active = p.connected && (busy || ['listening','transcribing','speaking'].includes(p.voice.state));
   const key = p.state === 'idle' ? p.voice.muted ? 'muted' : p.voice.state : p.state;
   const progress = p.connected && busy ? p.inferenceProgress : null;
-  const label = !p.connected ? 'Core disconnected' : progress ? 'Generating response' : states[key] || 'Standby';
+  const unverified = p.taskOutcome === 'unverified' && !busy;
+  const outcomeLabel = unverified ? 'Outcome unverified' : readable(p.taskOutcome || 'last request');
+  const outcomeGuidance = unverified && !['listening','transcribing','speaking'].includes(p.voice.state);
+  const label = !p.connected ? 'Core disconnected' : progress ? 'Generating response'
+    : outcomeGuidance ? 'Outcome unverified' : states[key] || 'Standby';
   const verified = p.integrity?.verified === true;
   const locked = p.integrity?.enforced && p.integrity.verified === false;
   const ready = p.connected && !locked && p.voice.enabled && !p.voice.muted && p.voice.audio_available && !['idle','disabled','muted','mic_overloaded'].includes(p.voice.state);
@@ -109,7 +113,7 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
     <div className="deck-grid">
       <aside className="deck-panel activity-panel">
         <div className="panel-heading"><Activity size={15}/> TASK ACTIVITY</div>
-        <div className="mission"><small>CURRENT REQUEST</small><p>{busy?(lastUser?.text||readable(p.activeTool||'Working')):lastUser?.text||'Awaiting your command'}</p><span className={busy?'task-live':'task-idle'}>{busy?'IN PROGRESS':lastUser?readable(p.taskOutcome||'last request').toUpperCase():'STANDBY'}</span></div>
+        <div className="mission"><small>CURRENT REQUEST</small><p>{busy?(lastUser?.text||readable(p.activeTool||'Working')):lastUser?.text||'Awaiting your command'}</p><span className={busy?'task-live':'task-idle'}>{busy?'IN PROGRESS':lastUser?outcomeLabel.toUpperCase():'STANDBY'}</span></div>
         <div className="progress-label"><h3>Execution log</h3><span>{p.liveSteps.length} recorded</span></div>
         {busy&&p.activeTool&&<div className="running-step"><Activity size={14}/><div>{readable(p.activeTool)}<small>Running now</small></div></div>}
         <div className="activity-list">{activity.length?activity.map(s=><div key={s.key} className="activity-row">{['ok','executed','executed_discovered'].includes(s.status)?<Check size={15}/>:<ChevronRight size={15}/>}<div>{readable(s.tool)}<small>{readable(s.status)}</small></div></div>):<p className="muted-copy">Tool activity will appear here as Vision works.</p>}</div>
@@ -118,7 +122,7 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
       <section className="deck-main">
         <div className="core-label"><span className={ready?'live-dot':'offline-dot'}/>{!p.connected?'MIC STATUS UNKNOWN':p.voice.muted?'MICROPHONE PAUSED':ready?'VOICE AVAILABLE':p.voice.state==='mic_overloaded'?'MIC INPUT OVERLOADED':'VOICE NOT READY'}</div>
         <Core active={active}/>
-        <div className="core-status" role="status"><h1>{label}</h1><p>{!p.connected?'Reconnecting automatically. Use Super+N to switch to Desktop.':progress?progress.receiving?'Receiving model output':'Waiting for model output':p.activeTool?`${readable(p.activeTool)} in progress`:busy?'Processing your request':ready?'Say “Hey Vision” or enter a command.':'Enter a command or check voice settings.'}</p>{progress&&<p aria-hidden="true" data-testid="inference-elapsed">{progress.elapsedSeconds}s elapsed</p>}</div>
+        <div className="core-status" role="status"><h1>{label}</h1><p>{!p.connected?'Reconnecting automatically. Use Super+N to switch to Desktop.':progress?progress.receiving?'Receiving model output':'Waiting for model output':p.activeTool?`${readable(p.activeTool)} in progress`:busy?'Processing your request':outcomeGuidance?'Check the active application for the result, or enter another command.':ready?'Say “Hey Vision” or enter a command.':'Enter a command or check voice settings.'}</p>{progress&&<p aria-hidden="true" data-testid="inference-elapsed">{progress.elapsedSeconds}s elapsed</p>}</div>
         {p.modeError&&<p role="alert" className="mode-error">{p.modeError}</p>}
         {(busy || playback) && <div className="flex gap-2">
           {busy && <button type="button" className="stop-task" onClick={p.onCancel}><Square size={13}/> Stop task</button>}
@@ -148,7 +152,7 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
         <div className="inference-card"><div className="panel-heading"><ArrowUpRight size={15}/> INFERENCE</div><strong>{p.tokensPerSec>0?p.tokensPerSec.toFixed(1):'—'} <small>tok/s</small></strong><span>{p.tokensPerSec>0?'Last measured generation':'No generation measured'}</span>{p.connected&&p.inferenceTiming&&<span data-testid="inference-timing">Last validated model stream: first content {p.inferenceTiming.first_content_ms.toFixed(0)} ms · total {p.inferenceTiming.stream_ms.toFixed(0)} ms</span>}<div className="mini-status"><span className={p.llmOnline?'live-dot':'offline-dot'}/>{p.llmOnline?'Local model online':'Model not ready'}</div></div>
         <div className="power-line"><Battery size={17}/><span>{percentage(p.stats?.battery?.percent)!==null&&typeof p.stats?.battery?.plugged==='boolean'?`${Math.round(p.stats.battery.percent)}% · ${p.stats.battery.plugged?'AC power':'Battery power'}`:'Power status unavailable'}</span></div>
       </>}
-        {sideTab==='workspace'&&<div className="workspace-summary"><div className="panel-heading"><Activity size={14}/> LIVE TASK STATUS</div><strong>{busy?label:p.taskOutcome&&p.taskOutcome!=='idle'?readable(p.taskOutcome):'Standby'}</strong><small>{p.liveSteps.length} recorded steps · {p.tokensPerSec>0?p.tokensPerSec.toFixed(1)+' tok/s':'No generation measured'}</small><button className="preview-desktop" onClick={()=>setSideTab('system')}>View system telemetry ↗</button></div>}
+        {sideTab==='workspace'&&<div className="workspace-summary"><div className="panel-heading"><Activity size={14}/> LIVE TASK STATUS</div><strong>{busy?label:p.taskOutcome&&p.taskOutcome!=='idle'?outcomeLabel:'Standby'}</strong><small>{p.liveSteps.length} recorded steps · {p.tokensPerSec>0?p.tokensPerSec.toFixed(1)+' tok/s':'No generation measured'}</small><button className="preview-desktop" onClick={()=>setSideTab('system')}>View system telemetry ↗</button></div>}
       </aside>
     </div>
     <footer className="deck-footer"><span><ShieldCheck size={13}/> LOCAL PROCESSING <i/>{verified?' INTEGRITY VERIFIED':' INTEGRITY UNKNOWN'}</span><span>{p.connected?<Wifi size={13}/>:<WifiOff size={13}/>} {p.stats?.hostname||'Vision OS'}</span><span>VISION OS <b>·</b> DEBIAN CORE</span></footer>

@@ -211,6 +211,44 @@ try {
   });
   await timing.waitFor();
   assert.equal(await timing.textContent(),'Last validated model stream: first content 180 ms · total 730 ms');
+
+  // A GUI input receipt is terminal for Vision, but not a verified task result.
+  await page.getByRole('button',{name:'Workspace',exact:true}).click();
+  await receive({type:'user_message',text:'Build project',source:'text'});
+  await receive({type:'state',state:'executing',tool:'gui_click_element'});
+  await receive({type:'reply',text:'Input sent. The result is not verified.',task_status:'unverified'});
+  await receive({type:'state',state:'idle'});
+  await receive({type:'voice_state',state:'idle'});
+  await page.locator('.mission').getByText('OUTCOME UNVERIFIED',{exact:true}).waitFor();
+  await page.locator('.workspace-summary').getByText('Outcome unverified',{exact:true}).waitFor();
+  await status.getByText('Check the active application for the result, or enter another command.').waitFor();
+  assert(await command.isEnabled());
+  assert.equal(await task.count(),0);
+  await page.evaluate(() => window.links.at(-1).close());
+  await page.waitForFunction(() => window.links.length === 4);
+  await page.evaluate(() => {
+    const ws = window.links.at(-1);
+    ws.open();
+    ws.receive({...window.hello,task_progress:{state:'idle',outcome:'unverified',
+      request:'Build project',reply:'Input sent. The result is not verified.'}});
+  });
+  await page.locator('.mission').getByText('OUTCOME UNVERIFIED',{exact:true}).waitFor();
+  assert(await command.isEnabled());
+
+  // Real pending work (e.g. an installer opened) retains its distinct status.
+  await receive({type:'user_message',text:'Install VLC',source:'text'});
+  await receive({type:'state',state:'executing',tool:'package_install'});
+  await receive({type:'reply',text:'Installer started.',task_status:'pending'});
+  await receive({type:'state',state:'idle'});
+  await page.locator('.mission').getByText('PENDING',{exact:true}).waitFor();
+  assert.equal(await status.getByText('Outcome unverified',{exact:true}).count(),0);
+  await receive({type:'user_message',text:'Open browser',source:'text'});
+  await receive({type:'state',state:'thinking'});
+  await task.waitFor();
+  await receive({type:'reply',text:'Opened browser.',task_status:'completed'});
+  await receive({type:'state',state:'idle'});
+  await page.locator('.mission').getByText('COMPLETED',{exact:true}).waitFor();
+  assert(await command.isEnabled());
   await page.evaluate(() => window.links.at(-1).close());
   await timing.waitFor({state:'hidden'});
   assert.deepEqual(errors,[]);
