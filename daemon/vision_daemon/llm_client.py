@@ -78,6 +78,47 @@ def _strict_json(text: str) -> Any:
     return parsed
 
 
+# A generous raw budget in addition to the existing 32K decoded content
+# budget. One 32K-character envelope can occupy almost 384 KiB as
+# escaped surrogate pairs; long valid replies still fit. Metadata/comments count too.
+_MAX_STREAM_BYTES = 4 * 1024 * 1024
+_MAX_STREAM_LINE_BYTES = 512 * 1024
+
+
+async def _bounded_stream_lines(response: httpx.Response):
+    """Read bounded raw SSE lines before JSON parsing, with Stop checkpoints."""
+    pending = bytearray()
+    total = 0
+    delivered = 0
+    async for chunk in response.aiter_raw():
+        total += len(chunk)
+        if total > _MAX_STREAM_BYTES:
+            raise LLMUnavailableError("Vision Core exceeded its stream limit.")
+        view = memoryview(chunk)
+        start = 0
+        # Scan each incoming chunk once, not the accumulating partial line.
+        # Check the budget before extending the bytearray, then decode only
+        # once a line is complete (including split UTF-8 sequences).
+        while (end := chunk.find(b"\n", start)) >= 0:
+            if len(pending) + end - start > _MAX_STREAM_LINE_BYTES:
+                raise LLMUnavailableError("Vision Core exceeded its stream limit.")
+            pending.extend(view[start:end])
+            line = pending.decode("utf-8").removesuffix("\r")
+            pending.clear()
+            yield line
+            start = end + 1
+            delivered += 1
+            if delivered % 128 == 0:
+                # A peer can send many already-buffered frames without a
+                # network await; give cancellation and progress a turn.
+                await asyncio.sleep(0)
+        if len(pending) + len(chunk) - start > _MAX_STREAM_LINE_BYTES:
+            raise LLMUnavailableError("Vision Core exceeded its stream limit.")
+        pending.extend(view[start:])
+    if pending:
+        yield pending.decode("utf-8").removesuffix("\r")
+
+
 class LlamaServerClient:
     def __init__(self, config: VisionConfig) -> None:
         self.config = config
@@ -163,7 +204,7 @@ class LlamaServerClient:
         finished = False
         done = False
         # A single request-scoped reporter never queues deltas or delays the
-        # HTTP reader. Show elapsed time even while waiting for the first byte.
+        # HTTP reader. Show elapsed time until the first nonblank content.
         first_content = asyncio.Event()
         notify = self.on_progress
 
@@ -196,11 +237,14 @@ class LlamaServerClient:
             # Bound total generation time as well as the HTTP read timeout.
             async with asyncio.timeout(90):
                 client = self._http()
-                async with client.stream("POST", url, json=payload) as resp:
+                async with client.stream("POST", url, json=payload,
+                                         headers={"Accept-Encoding": "identity"}) as resp:
                     resp.raise_for_status()
                     if "text/event-stream" not in resp.headers.get("content-type", "").lower():
                         raise LLMUnavailableError("Vision Core returned a non-streaming response.")
-                    async for line in resp.aiter_lines():
+                    if resp.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                        raise LLMUnavailableError("Vision Core returned an unsupported stream encoding.")
+                    async for line in _bounded_stream_lines(resp):
                         if not line.startswith("data:"):
                             continue
                         data = line[5:].strip()
@@ -237,10 +281,14 @@ class LlamaServerClient:
                                 if chars > 32768:
                                     raise LLMUnavailableError("Vision Core exceeded its response limit.")
                                 chunks.append(delta)
-                                received += 1
-                                if received == 1:
-                                    first_content_ms = (time.perf_counter() - t0) * 1000.0
-                                    first_content.set()
+                                # Preserve every byte of the eventual envelope,
+                                # but padding/whitespace alone is not content
+                                # for the progress UI or first-content timing.
+                                if delta.strip():
+                                    received += 1
+                                    if received == 1:
+                                        first_content_ms = (time.perf_counter() - t0) * 1000.0
+                                        first_content.set()
         except (httpx.HTTPError, TimeoutError, ValueError, TypeError, AttributeError, RecursionError) as exc:
             raise LLMUnavailableError(f"Vision Core generation failed: {type(exc).__name__}") from exc
         finally:
