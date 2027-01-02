@@ -10,11 +10,13 @@ from vision_voice import main as voice
 from vision_voice.audio_io import PCMStream
 
 
-@pytest.mark.parametrize("answer_delay, stall", [
-    (.05, False), (.45, False), (2.30, False), (5.05, False),
-    (.45, True), (None, True),
+@pytest.mark.parametrize("answer_delay, stall, variant", [
+    (.05, False, "normal"), (.45, False, "normal"), (2.30, False, "normal"), (5.05, False, "normal"),
+    (.45, True, "normal"), (None, True, "normal"),
+    (.05, False, "malformed_status"), (.05, False, "nested_reply"),
+    (.05, False, "contradictory_ok"), (0., False, "ptt_at_completion"),
 ])
-def test_voice_pickup_latency_quiet_room(tmp_path, monkeypatch, answer_delay, stall):
+def test_voice_pickup_latency_quiet_room(tmp_path, monkeypatch, answer_delay, stall, variant):
     trigger = tmp_path / "vision-ptt.trigger"
     trigger.touch()
     stop = []
@@ -41,7 +43,9 @@ def test_voice_pickup_latency_quiet_room(tmp_path, monkeypatch, answer_delay, st
 
     stt = Mock()
     stt.transcribe.side_effect = (["open calculator", "stop current task and open calculator"]
-                                  if answer_delay is None else ["open calculator"])
+                                  if answer_delay is None else
+                                  ["open calculator", "open calculator"] if variant == "ptt_at_completion"
+                                  else ["open calculator"])
     monkeypatch.setattr(voice, "InterruptibleSTT", lambda _: stt)
     tts = Mock()
     monkeypatch.setattr(voice, "PiperTTS", lambda *a, **kw: tts)
@@ -54,7 +58,7 @@ def test_voice_pickup_latency_quiet_room(tmp_path, monkeypatch, answer_delay, st
 
     def post(url, json=None):
         assert url.endswith("/api/voice/tasks")
-        assert json == {"text": "open calculator", "replace_current": bool(submitted)}
+        assert json == {"text": "open calculator", "replace_current": bool(submitted) and answer_delay is None}
         submitted.append(virtual[0])
         return httpx.Response(202, json={"task_id": str(len(submitted)) * 32})
     client.post.side_effect = post
@@ -71,10 +75,21 @@ def test_voice_pickup_latency_quiet_room(tmp_path, monkeypatch, answer_delay, st
             virtual[0] += kwargs.get("timeout", 3.0)
             raise httpx.ReadTimeout("synthetic stalled GET")
         if answer_delay is not None and elapsed + 1e-7 < answer_delay:
-            return httpx.Response(200, json={"state": "running"})
-        return httpx.Response(200, json={"state": "finished", "result": {
-            "ok": True, "task_status": "completed", "reply": "Completed synthetic request."
-        }})
+            return httpx.Response(200, json={"state": "running", "result": {
+                "task_status": "running", "reply": "Private interim content."
+            }})
+        result = {"ok": True, "task_status": "completed", "reply": "Completed synthetic request."}
+        if variant == "malformed_status":
+            result.update(task_status="running", reply="Private partial content.")
+        elif variant == "nested_reply":
+            result["reply"] = {"tool": "Private nested payload."}
+        elif variant == "contradictory_ok":
+            result.update(task_status="failed", reply="Private inconsistent response.")
+        elif variant == "ptt_at_completion" and len(submitted) == 1:
+            # The user presses PTT while the completed first result is read.
+            trigger.touch()
+            result["reply"] = "Old result must not start speech."
+        return httpx.Response(200, json={"state": "finished", "result": result})
     client.get.side_effect = get
 
     def speak(text, cancelled):
@@ -99,7 +114,7 @@ def test_voice_pickup_latency_quiet_room(tmp_path, monkeypatch, answer_delay, st
         def close(self):
             self.closed = True
         def utterance(self, *args, **kwargs):
-            frames = iter([TONE] * 4 + [QUIET] * 6) if not submitted or (answer_delay is None and len(submitted) == 1 and polls) else None
+            frames = iter([TONE] * 4 + [QUIET] * 6) if not submitted or ((answer_delay is None or variant == "ptt_at_completion") and len(submitted) == 1 and polls) else None
             def read():
                 virtual[0] += .1
                 return next(frames) if frames is not None else QUIET
@@ -109,7 +124,7 @@ def test_voice_pickup_latency_quiet_room(tmp_path, monkeypatch, answer_delay, st
             return stream.utterance(*args, **kwargs)
     monkeypatch.setattr(voice, "PCMStream", SyntheticStream)
     assert voice.main() == 0
-    if answer_delay is None:
+    if answer_delay is None or variant == "ptt_at_completion":
         assert len(submitted) == 2 and len(spoken) == 1
         assert len(polls) == 2
         # One second of synthetic PTT speech + no more than a short status
@@ -121,7 +136,11 @@ def test_voice_pickup_latency_quiet_room(tmp_path, monkeypatch, answer_delay, st
         assert all(not clip.exists() for clip in clips)
         return
     assert len(submitted) == 1 and len(spoken) == 1
-    assert spoken[0][0] == "Completed synthetic request."
+    if variant == "normal":
+        assert spoken[0][0] == "Completed synthetic request."
+    else:
+        assert spoken[0][0] == "Vision could not verify the task result. Check task activity before retrying."
+        assert "Private" not in str(voice.write_voice_status.call_args.args[0].get("last_result"))
     pickup = spoken[0][1]
     print(f"done={answer_delay:.2f} pickup={pickup:.2f} gap={pickup-answer_delay:.2f}; polls={len(polls)}")
     # Quiet PCM chunks are 100ms and the probe cadence is 250ms.

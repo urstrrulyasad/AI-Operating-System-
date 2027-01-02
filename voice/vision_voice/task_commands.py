@@ -47,12 +47,32 @@ def submission_result(response):
     return None, f"Vision could not start the task (HTTP {response.status_code})."
 
 
+_SUCCESSFUL_OUTCOMES = {"answered", "completed"}
+_OTHER_OUTCOMES = {"failed", "partial", "pending", "unverified"}
+_UNVERIFIED_RESULT = "Vision could not verify the task result. Check task activity before retrying."
+
+
 def finished_task_result(response):
-    """Ignore malformed or incomplete poll responses and suppress stale cancel TTS."""
+    """Return only a validated final speech result, never arbitrary payloads.
+
+    Nonterminal/transport errors are left pending for the existing bounded
+    poll loop. A malformed *finished* wrapper is not proof of success: end
+    local tracking with fixed guidance rather than read raw data or retry.
+    """
     data = task_response_json(response)
     if not response.is_success or not data or data.get("state") != "finished":
         return None
     result = data.get("result")
-    if not isinstance(result, dict):
-        return None
-    return result
+    if isinstance(result, dict):
+        status = result.get("task_status")
+        reply = result.get("reply")
+        valid_reply = isinstance(reply, str) and bool(reply.strip()) and len(reply) <= 32768
+        if status == "cancelled":
+            # Stop must remain silent even if the cancelled reply is malformed.
+            return {"ok": False, "task_status": "cancelled",
+                    "reply": reply if valid_reply and result.get("ok") is False else "Task stopped."}
+        if (isinstance(status, str) and status in (_SUCCESSFUL_OUTCOMES | _OTHER_OUTCOMES)
+                and result.get("ok") is (status in _SUCCESSFUL_OUTCOMES) and valid_reply):
+            # Only the final user-facing reply can enter TTS/diagnostics.
+            return {"ok": result["ok"], "task_status": status, "reply": reply}
+    return {"ok": False, "task_status": "failed", "reply": _UNVERIFIED_RESULT}
