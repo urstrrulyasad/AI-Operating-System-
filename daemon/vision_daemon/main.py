@@ -281,9 +281,13 @@ def create_app(
             agent.cancel()
             if voice_tasks:
                 await asyncio.gather(*voice_tasks.values(), return_exceptions=True)
-            await scheduler.stop()
-            if broker is not None:
-                await broker.close()
+            try:
+                await scheduler.stop()
+                if broker is not None:
+                    await broker.close()
+            finally:
+                if isinstance(llm, LlamaServerClient):
+                    await llm.aclose()
 
     docs_enabled = not cfg.integrity.enforce
     app = FastAPI(
