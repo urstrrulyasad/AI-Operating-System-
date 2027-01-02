@@ -71,7 +71,7 @@ jobs:
 
       - name: Cache verified model pack
         id: model-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .cache/model-pack
           key: vision-models-${{ inputs.preset || 'qwen2.5-1.5b' }}-qwen25-6a1a2eb6-whisper-921e4cf8-piper-149984ff
