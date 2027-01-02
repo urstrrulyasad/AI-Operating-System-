@@ -13,6 +13,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -22,6 +23,11 @@ PUBLIC = "https://github.com/urstrrulyasad/AI-Operating-System-/releases/downloa
 ISO = "vision-os-amd64.iso"
 MAX_ISO = 16 * 1024**3
 BLOCK = 1024**2
+ROLLING_RETRY_DELAYS = (2, 4)
+
+
+class ReleaseIncomplete(ValueError):
+    """A required asset is not yet present/uploaded in a public release."""
 
 
 class GitHubOnly(HTTPRedirectHandler):
@@ -77,7 +83,9 @@ def release(tag):
 
     def require(name, maximum):
         item = assets.get(name)
-        if not item or item["state"] != "uploaded" or type(item["id"]) is not int or item["id"] <= 0 \
+        if item is None or item.get("state") == "new":
+            raise ReleaseIncomplete("Release asset not yet available: " + name)
+        if item["state"] != "uploaded" or type(item["id"]) is not int or item["id"] <= 0 \
                 or type(item["size"]) is not int or not 0 < item["size"] <= maximum \
                 or not re.fullmatch(r"sha256:[0-9a-f]{64}", item["digest"] or ""):
             raise ValueError("Missing or invalid GitHub asset metadata for " + name)
@@ -126,6 +134,26 @@ def release(tag):
     if sum(p["size"] for p in parts) != size:
         raise ValueError("Combined size differs from build metadata")
     return info, expected, parts
+
+
+def resolve_release(tag):
+    """Retry only incomplete rolling metadata, from a fresh snapshot each time."""
+    for delay in (*ROLLING_RETRY_DELAYS, None):
+        try:
+            return release(tag)
+        except HTTPError as exc:
+            if tag != "vision-dev" or exc.code != 404:
+                raise
+            if exc.headers and (exc.headers.get("Retry-After") or exc.headers.get("X-RateLimit-Remaining") == "0"):
+                raise
+            exc.close()
+        except ReleaseIncomplete:
+            if tag != "vision-dev":
+                raise
+        if delay is None:
+            raise ValueError("Rolling preview temporarily unavailable or incomplete; retry later, or verify a retained ISO offline")
+        print(f"Rolling preview not ready; checking fresh metadata in {delay}s.", file=sys.stderr)
+        time.sleep(delay)
 
 
 def cache_file(directory, asset):
@@ -275,6 +303,7 @@ def main():
     parser.add_argument("--tag", default="vision-dev", help="GitHub release tag (default: rolling development preview)")
     parser.add_argument("--output-dir", type=Path, default=Path.cwd())
     parser.add_argument("--check", action="store_true", help="Verify release metadata only; do not download the ISO")
+    parser.add_argument("--expected-release-commit", help="Pin the full Git commit of the release before downloading")
     parser.add_argument("--expected-sha256", help="Pin a previously recorded full ISO SHA-256 digest")
     parser.add_argument("--verify-local", type=Path, help="Verify a retained ISO offline against --expected-sha256; no downloads or writes")
     parser.add_argument("--verify-signed-local", type=Path, help="Verify a retained ISO offline using an independently trusted public key")
@@ -284,6 +313,12 @@ def main():
     parser.add_argument("--expected-commit", help="Independently recorded full lowercase Git commit")
     args = parser.parse_args()
     try:
+        release_commit = args.expected_release_commit
+        if release_commit is not None:
+            if not re.fullmatch(r"[0-9a-f]{40}", release_commit):
+                raise ValueError("Expected release commit must be 40 lowercase hexadecimal characters")
+            if args.verify_local is not None or args.verify_signed_local is not None:
+                raise ValueError("--expected-release-commit applies only to public release lookup")
         signed_inputs = (args.checksum_record, args.signature, args.trusted_public_key, args.expected_commit)
         if args.verify_signed_local is not None:
             if any(value is None for value in signed_inputs) or args.verify_local is not None or args.check or args.expected_sha256 is not None:
@@ -302,7 +337,9 @@ def main():
                 raise ValueError("--verify-local requires --expected-sha256 and cannot be combined with --check")
             verify_local(args.verify_local, pinned)
             return 0
-        info, expected, parts = release(args.tag)
+        info, expected, parts = resolve_release(args.tag)
+        if release_commit is not None and info["commit"] != release_commit:
+            raise ValueError("Release commit does not match the pinned commit; no image downloaded.")
         if pinned is not None and expected != pinned:
             raise ValueError("Release digest does not match the pinned ISO; no image downloaded. The rolling preview may have changed.")
         print(f"Vision OS {args.tag} / {info['commit']} / {info['iso_bytes']:,} bytes / {len(parts)} part(s)")
@@ -311,7 +348,10 @@ def main():
         if not args.check:
             download(args.output_dir, info["iso_bytes"], expected, parts)
     except HTTPError as exc:
-        print(f"GitHub returned HTTP {exc.code}. Check release availability and API limits.", file=sys.stderr)
+        if exc.code == 404:
+            print("GitHub release or asset unavailable (HTTP 404). Retry later with the same pins; use a retained ISO for offline recovery.", file=sys.stderr)
+        else:
+            print(f"GitHub returned HTTP {exc.code}. Check release availability and API limits.", file=sys.stderr)
         return 1
     except (OSError, URLError, HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
         print("Download refused:", exc, file=sys.stderr)

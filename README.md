@@ -77,11 +77,16 @@ rolling build may need more space. If a cached part fails verification,
 start in a fresh folder. After success, keep `vision-os-amd64.iso`; the
 `.vision-downloads` cache is no longer needed.
 
-The downloader looks up the tag once through the GitHub API, then uses
+The downloader looks up the tag through the GitHub API, then uses
 the repository’s public release links for each file without credentials.
 It checks each file against the size and SHA-256 from that lookup. If the
 rolling preview changes mid-transfer, mismatched files are refused. If
-GitHub limits the initial lookup, wait or use the manual steps below.
+the rolling release is briefly missing or its required assets are still
+uploading, metadata checks retry twice (after 2 and 4 seconds) from a
+fresh snapshot. This never retries invalid manifests, rate limits or ISO
+transfers automatically. If the preview remains unavailable, retry later
+or use a previously verified retained image. If GitHub limits the lookup,
+wait or use the manual steps below. Keep any recorded pins when retrying.
 
 ### Retain a previously tested preview for recovery
 
@@ -90,6 +95,10 @@ in a separate folder, and record its full SHA-256 and commit in a trusted
 location separately from the image. A recorded digest pins the exact bytes,
 not publisher identity. To refuse a changed download, add
 `--expected-sha256 <recorded-digest>` to the download command above.
+Also use `--expected-release-commit <recorded-commit>` to require the
+expected build commit (40 lowercase hexadecimal characters). These pins
+check release metadata and image integrity, not publisher authenticity.
+Both apply to `--check` and downloads, including after metadata retries.
 
 Before using the retained ISO to recover from an incompatible new preview,
 verify it locally with Python 3.11+ (no internet or packages required):

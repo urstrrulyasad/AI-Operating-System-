@@ -353,3 +353,136 @@ def test_signed_local_cli_verification_and_fail_closed(tmp_path, monkeypatch, ca
                                                 "--expected-sha256", hashlib.sha256(image.read_bytes()).hexdigest(),
                                                 "--signature", str(sig)])
     assert downloader.main() == 1
+
+
+def test_rolling_lookup_retries_404_and_missing_asset_from_fresh_metadata(tmp_path, monkeypatch):
+    content, assets, _, requests = fake_release(tmp_path, monkeypatch)
+    original_get = downloader.get
+    asset = next(a for a in assets if a["name"] == "BUILD_INFO.json")
+    attempts, delays = [], []
+
+    def transient_get(url, accept):
+        if url == TAG_API + "vision-dev":
+            attempts.append(url)
+            if len(attempts) == 1:
+                raise downloader.HTTPError(url, 404, "Preview replacing", {}, None)
+            if len(attempts) == 2:
+                assets.remove(asset)
+            if len(attempts) == 3:
+                assets.append(asset)
+        return original_get(url, accept)
+
+    monkeypatch.setattr(downloader, "get", transient_get)
+    monkeypatch.setattr(downloader.time, "sleep", delays.append)
+    dest = tmp_path / "no image here"
+    monkeypatch.setattr(downloader.sys, "argv", [
+        "download-vision.py", "--check", "--output-dir", str(dest),
+        "--expected-release-commit", "a" * 40,
+        "--expected-sha256", hashlib.sha256(content).hexdigest(),
+    ])
+    assert downloader.main() == 0
+    assert len(attempts) == 3 and delays == [2, 4]
+    assert requests == [TAG_API + "vision-dev"] * 2 + [
+        DEV + name for name in ("BUILD_INFO.json", "SHA256SUMS", "ISO_PARTS_MANIFEST.txt", "PART_SHA256SUMS")
+    ]
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize("tag,code,headers,max_attempts", [
+    ("vision-dev", 404, {}, 3),
+    ("vision-dev", 404, {"X-RateLimit-Remaining": "0"}, 1),
+    ("vision-dev", 404, {"Retry-After": "60"}, 1),
+    ("vision-dev", 403, {}, 1),
+    ("vision-dev", 429, {}, 1),
+    ("vision-dev", 503, {}, 1),
+    ("v1.2.3", 404, {}, 1),
+])
+def test_release_retry_policy_is_bounded(tmp_path, monkeypatch, capsys, tag, code, headers, max_attempts):
+    urls, delays = [], []
+
+    def fail(url, accept):
+        urls.append(url)
+        raise downloader.HTTPError(url, code, "unavailable", headers, None)
+
+    monkeypatch.setattr(downloader, "get", fail)
+    monkeypatch.setattr(downloader.time, "sleep", delays.append)
+    monkeypatch.setattr(downloader.sys, "argv", ["download-vision.py", "--tag", tag, "--check"])
+    assert downloader.main() == 1
+    assert urls == [TAG_API + tag] * max_attempts
+    assert delays == ([2, 4] if max_attempts == 3 else [])
+    assert "Verified" not in capsys.readouterr().out
+
+
+def test_metadata_retry_does_not_downgrade_pins_or_reuse_snapshot(tmp_path, monkeypatch):
+    import json
+    content, assets, responses, requests = fake_release(tmp_path, monkeypatch)
+    original_get = downloader.get
+    build_info_url = DEV + "BUILD_INFO.json"
+    sha_url = DEV + "SHA256SUMS"
+    current_build = json.loads(responses[build_info_url])
+    attempts, delays = [], []
+
+    def changing_get(url, accept):
+        if url == TAG_API + "vision-dev":
+            attempts.append(url)
+            if len(attempts) > 1:
+                new_commit = "b" * 40
+                current_build["commit"] = new_commit
+                raw = json.dumps(current_build).encode()
+                responses[build_info_url] = raw
+                current_asset = next(a for a in assets if a["name"] == "BUILD_INFO.json")
+                current_asset["size"] = len(raw)
+                current_asset["digest"] = "sha256:" + hashlib.sha256(raw).hexdigest()
+                return io.BytesIO(json.dumps({
+                    "tag_name": "vision-dev", "draft": False,
+                    "target_commitish": new_commit, "assets": assets,
+                }).encode())
+        elif url == sha_url and len(attempts) == 1:
+            raise downloader.HTTPError(url, 404, "asset retired", {}, None)
+        return original_get(url, accept)
+
+    monkeypatch.setattr(downloader, "get", changing_get)
+    monkeypatch.setattr(downloader.time, "sleep", delays.append)
+    dest = tmp_path / "output"
+    monkeypatch.setattr(downloader.sys, "argv", [
+        "download-vision.py", "--output-dir", str(dest),
+        "--expected-release-commit", "a" * 40,
+        "--expected-sha256", hashlib.sha256(content).hexdigest(),
+    ])
+    assert downloader.main() == 1
+    assert len(attempts) == 2 and delays == [2]
+    assert requests.count(build_info_url) == 2
+    assert all(DEV + p["name"] not in requests for p in assets if ".part-" in p["name"])
+    assert not dest.exists()
+
+
+def test_digest_mismatch_never_retries(tmp_path, monkeypatch):
+    _, _, responses, requests = fake_release(tmp_path, monkeypatch)
+    responses[DEV + "ISO_PARTS_MANIFEST.txt"] += b"untrusted"
+
+    def refuse_delay(delay):
+        pytest.fail("Invalid content must not trigger retries")
+
+    monkeypatch.setattr(downloader.time, "sleep", refuse_delay)
+    monkeypatch.setattr(downloader.sys, "argv", ["download-vision.py", "--check"])
+    assert downloader.main() == 1
+    assert requests.count(TAG_API + "vision-dev") == 1
+
+
+def test_not_yet_uploaded_asset_retries_but_invalid_uploaded_metadata_does_not(tmp_path, monkeypatch):
+    _, assets, _, requests = fake_release(tmp_path, monkeypatch)
+    build = next(a for a in assets if a["name"] == "BUILD_INFO.json")
+    build["state"] = "new"
+    delays = []
+
+    def wait_for_upload(delay):
+        delays.append(delay)
+        build["state"] = "uploaded"
+
+    monkeypatch.setattr(downloader.time, "sleep", wait_for_upload)
+    monkeypatch.setattr(downloader.sys, "argv", ["download-vision.py", "--check"])
+    assert downloader.main() == 0
+    assert delays == [2] and requests.count(TAG_API + "vision-dev") == 2
+    build["digest"] = None
+    assert downloader.main() == 1
+    assert delays == [2] and requests.count(TAG_API + "vision-dev") == 3
