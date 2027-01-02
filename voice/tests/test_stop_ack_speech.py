@@ -106,7 +106,7 @@ def test_stop_silences_old_reply_without_cancelling_new_voice_work(tmp_path, mon
         def utterance(self, *args, **kwargs):
             frames = iter([TONE] * 4 + [QUIET] * 6)
             stream = object.__new__(PCMStream)
-            stream.read_frame = lambda: next(frames)
+            stream.read_frame = lambda **_kwargs: next(frames)
             stream.flush = Mock()
             return stream.utterance(*args, **kwargs)
     monkeypatch.setattr(voice, "PCMStream", SyntheticStream)

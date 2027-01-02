@@ -15,6 +15,7 @@ from vision_voice.audio_io import PCMStream
     (.45, True, "normal"), (None, True, "normal"),
     (.05, False, "malformed_status"), (.05, False, "nested_reply"),
     (.05, False, "contradictory_ok"), (0., False, "ptt_at_completion"),
+    (None, False, "ptt_during_pcm_stall"),
 ])
 def test_voice_pickup_latency_quiet_room(tmp_path, monkeypatch, answer_delay, stall, variant):
     trigger = tmp_path / "vision-ptt.trigger"
@@ -74,7 +75,7 @@ def test_voice_pickup_latency_quiet_room(tmp_path, monkeypatch, answer_delay, st
                 trigger.touch()
             virtual[0] += kwargs.get("timeout", 3.0)
             raise httpx.ReadTimeout("synthetic stalled GET")
-        if answer_delay is not None and elapsed + 1e-7 < answer_delay:
+        if (variant == "ptt_during_pcm_stall" and len(submitted) == 1) or (answer_delay is not None and elapsed + 1e-7 < answer_delay):
             return httpx.Response(200, json={"state": "running", "result": {
                 "task_status": "running", "reply": "Private interim content."
             }})
@@ -115,11 +116,26 @@ def test_voice_pickup_latency_quiet_room(tmp_path, monkeypatch, answer_delay, st
             self.closed = True
         def utterance(self, *args, **kwargs):
             frames = iter([TONE] * 4 + [QUIET] * 6) if not submitted or ((answer_delay is None or variant == "ptt_at_completion") and len(submitted) == 1 and polls) else None
-            def read():
+            def read(**_kwargs):
                 virtual[0] += .1
                 return next(frames) if frames is not None else QUIET
             stream = object.__new__(PCMStream)
-            stream.read_frame = read
+            if variant == "ptt_during_pcm_stall" and len(submitted) == 1 and kwargs.get("idle_ready"):
+                # Use the actual frame-read condition against a simulated
+                # silent PipeWire stall. A PTT arrives during its first wait.
+                class StallCondition:
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *_args):
+                        pass
+                    def wait(self, timeout):
+                        trigger.touch()
+                        virtual[0] += timeout
+                stream.condition = StallCondition()
+                stream.frames = []
+                stream.closed = False
+            else:
+                stream.read_frame = read
             stream.flush = Mock()
             return stream.utterance(*args, **kwargs)
     monkeypatch.setattr(voice, "PCMStream", SyntheticStream)
@@ -129,6 +145,9 @@ def test_voice_pickup_latency_quiet_room(tmp_path, monkeypatch, answer_delay, st
         assert len(polls) == 2
         # One second of synthetic PTT speech + no more than a short status
         # read; the legacy 3s task-client timeout would yield four seconds.
+        if variant == "ptt_during_pcm_stall":
+            print(f"stalled PCM: new turn admitted after {submitted[1] - submitted[0]:.2f}s"
+                  " (includes 1s synthetic command capture)")
         assert submitted[1] - submitted[0] < 1.3
         assert stt.transcribe.call_count == 2
         assert all(timeout is not None and timeout <= .1 for _, timeout in polls)

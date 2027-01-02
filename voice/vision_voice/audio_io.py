@@ -437,17 +437,27 @@ class PCMStream:
         with self.condition:
             self.frames.clear()
 
-    def read_frame(self, timeout: float = 1.5) -> bytes:
+    def read_frame(self, timeout: float = 1.5,
+                   cancelled: Callable[[], bool] | None = None) -> bytes | None:
+        """Wait for the next frame, or return None on an explicit interruption.
+
+        A stalled recorder may never notify the condition. Wake briefly to
+        observe local cancellation without changing the normal frame deadline;
+        never call privacy/control checks while holding the producer lock.
+        """
         deadline = time.monotonic() + timeout
-        with self.condition:
-            while not self.frames and not self.closed:
+        while True:
+            if cancelled is not None and cancelled():
+                return None
+            with self.condition:
+                if self.frames:
+                    return self.frames.popleft()
+                if self.closed:
+                    raise OSError("Microphone stream closed")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("Microphone stopped producing audio")
-                self.condition.wait(remaining)
-            if not self.frames:
-                raise OSError("Microphone stream closed")
-            return self.frames.popleft()
+                self.condition.wait(min(remaining, 0.1) if cancelled is not None else remaining)
 
     def utterance(self, wait_seconds: float, threshold: float, max_seconds: float = 8.0,
                   cancelled: Callable[[], bool] | None = None,
@@ -469,7 +479,13 @@ class PCMStream:
             if cancelled is not None and cancelled():
                 self.flush()
                 return b""
-            frame = self.read_frame()
+            # The recorder can stall even while this process stays alive.
+            # Interrupt the wait itself rather than turning a PTT/privacy
+            # change into an audio failure and exponential recovery delay.
+            frame = self.read_frame(cancelled=cancelled)
+            if frame is None:
+                self.flush()
+                return b""
             filtered = highpass_speech_pcm16(frame)
             level = pcm16_rms(filtered)
             if ambient_observer is not None:
