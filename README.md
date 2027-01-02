@@ -77,6 +77,12 @@ rolling build may need more space. If a cached part fails verification,
 start in a fresh folder. After success, keep `vision-os-amd64.iso`; the
 `.vision-downloads` cache is no longer needed.
 
+The downloader looks up the tag once through the GitHub API, then uses
+the repository’s public release links for each file without credentials.
+It checks each file against the size and SHA-256 from that lookup. If the
+rolling preview changes mid-transfer, mismatched files are refused. If
+GitHub limits the initial lookup, wait or use the manual steps below.
+
 ### Retain a previously tested preview for recovery
 
 The rolling preview is replaced by newer builds. Keep a previously tested ISO

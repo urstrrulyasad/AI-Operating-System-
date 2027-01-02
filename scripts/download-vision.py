@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 API = "https://api.github.com/repos/urstrrulyasad/AI-Operating-System-/releases"
+PUBLIC = "https://github.com/urstrrulyasad/AI-Operating-System-/releases/download"
 ISO = "vision-os-amd64.iso"
 MAX_ISO = 16 * 1024**3
 BLOCK = 1024**2
@@ -32,8 +33,8 @@ class GitHubOnly(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def get(endpoint, accept):
-    req = Request(API + endpoint, headers={"Accept": accept, "User-Agent": "VisionOS-Downloader"})
+def get(url, accept):
+    req = Request(url, headers={"Accept": accept, "User-Agent": "VisionOS-Downloader"})
     return build_opener(GitHubOnly()).open(req, timeout=60)
 
 
@@ -55,14 +56,14 @@ def transfer(source, asset, target, full=None):
 
 
 def fetch(asset, target):
-    with get("/assets/" + str(asset["id"]), "application/octet-stream") as source:
+    with get(asset["public_url"], "application/octet-stream") as source:
         transfer(source, asset, target)
 
 
 def release(tag):
     if not re.fullmatch(r"vision-dev|v[0-9][a-zA-Z0-9._-]{0,79}", tag):
         raise ValueError("Expected vision-dev or an explicit version tag")
-    with get("/tags/" + tag, "application/vnd.github+json") as response:
+    with get(API + "/tags/" + tag, "application/vnd.github+json") as response:
         raw = response.read(BLOCK + 1)
         if len(raw) > BLOCK:
             raise ValueError("Oversized release metadata")
@@ -79,7 +80,12 @@ def release(tag):
                 or type(item["size"]) is not int or not 0 < item["size"] <= maximum \
                 or not re.fullmatch(r"sha256:[0-9a-f]{64}", item["digest"] or ""):
             raise ValueError("Missing or invalid GitHub asset metadata for " + name)
-        return item
+        # Only fixed metadata names or validated, consecutive image names reach here.
+        # Never follow a URL supplied by the release. Bind every transfer to this tag.
+        public_url = f"{PUBLIC}/{tag}/{name}"
+        if item.get("browser_download_url") != public_url:
+            raise ValueError("Unexpected public release URL for " + name)
+        return {**item, "public_url": public_url}
 
     def metadata(name):
         target = io.BytesIO()
