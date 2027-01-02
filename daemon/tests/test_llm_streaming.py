@@ -150,3 +150,46 @@ async def test_usage_only_event_after_stop_is_valid():
         result = await client.complete([])
         assert result.envelope["text"] == "OK"
         assert result.tokens_per_sec == 5
+
+
+@pytest.mark.asyncio
+async def test_silent_server_has_waiting_progress_and_stop_cleans_up():
+    fixture = StreamServer([], hold=True)
+    updates = []
+    tick = asyncio.Event()
+    async with fixture as client:
+        async def progress(update):
+            updates.append(update)
+            tick.set()
+
+        client.on_progress = progress
+        task = asyncio.create_task(client.complete([]))
+        try:
+            await asyncio.wait_for(tick.wait(), 3)
+            assert updates[0]["chunks_received"] == 0
+            assert updates[0]["elapsed_ms"] >= 900
+            assert set(updates[0]) == {"type", "elapsed_ms", "chunks_received"}
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await asyncio.wait_for(fixture.disconnected.wait(), 2)
+
+
+@pytest.mark.asyncio
+async def test_stalled_hud_does_not_hold_http_reader_or_survive_response():
+    started, cleaned = asyncio.Event(), asyncio.Event()
+    async with StreamServer([event('{"type":"reply",'), event('"text":"private"}', finish="stop"),
+                             b"data: [DONE]\n\n"]) as client:
+        async def progress(update):
+            assert "private" not in str(update)
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned.set()
+
+        client.on_progress = progress
+        result = await asyncio.wait_for(client.complete([]), 2)
+        assert started.is_set() and cleaned.is_set()
+        assert result.envelope == {"type": "reply", "text": "private"}

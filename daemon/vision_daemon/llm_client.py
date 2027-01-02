@@ -113,9 +113,37 @@ class LlamaServerClient:
         chars = 0
         received = 0
         timings: dict[str, Any] = {}
-        last_progress = 0.0
         finished = False
         done = False
+        # A single request-scoped reporter never queues deltas or delays the
+        # HTTP reader. Show elapsed time even while waiting for the first byte.
+        first_content = asyncio.Event()
+        notify = self.on_progress
+
+        async def report_progress():
+            if notify is None:
+                return
+            while True:
+                elapsed = time.perf_counter() - t0
+                until_tick = max(0.001, math.floor(elapsed) + 1 - elapsed)
+                if first_content.is_set():
+                    await asyncio.sleep(until_tick)
+                else:
+                    try:
+                        async with asyncio.timeout(until_tick):
+                            await first_content.wait()
+                    except TimeoutError:
+                        pass
+                try:
+                    async with asyncio.timeout(0.15):
+                        await notify({"type": "inference_progress",
+                                      "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+                                      "chunks_received": received})
+                except (TimeoutError, OSError):
+                    # A missing or slow HUD is not an inference failure.
+                    continue
+
+        reporter = asyncio.create_task(report_progress()) if notify is not None else None
         try:
             # Bound total generation time as well as the HTTP read timeout.
             async with asyncio.timeout(90):
@@ -162,14 +190,16 @@ class LlamaServerClient:
                                         raise LLMUnavailableError("Vision Core exceeded its response limit.")
                                     chunks.append(delta)
                                     received += 1
-                            now = time.perf_counter()
-                            if received and self.on_progress is not None and now - last_progress >= 0.25:
-                                last_progress = now
-                                await self.on_progress({"type": "inference_progress",
-                                                        "elapsed_ms": round((now - t0) * 1000),
-                                                        "chunks_received": received})
+                                    if received == 1:
+                                        first_content.set()
         except (httpx.HTTPError, TimeoutError, ValueError, TypeError, AttributeError, RecursionError) as exc:
             raise LLMUnavailableError(f"Vision Core generation failed: {type(exc).__name__}") from exc
+        finally:
+            # Join before relinquishing the task slot: late updates from an
+            # abandoned turn must not reach the next session.
+            if reporter is not None:
+                reporter.cancel()
+                await asyncio.gather(reporter, return_exceptions=True)
         if not (finished and done):
             raise LLMUnavailableError("Vision Core stream ended before generation completed.")
 
