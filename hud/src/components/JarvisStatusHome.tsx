@@ -10,12 +10,12 @@ interface Props {
   inferenceProgress?: InferenceProgress | null;
   inferenceTiming?: InferenceTiming | null;
   receiptWarning?: boolean; onDismissReceiptWarning?: () => void;
-  taskError?: string | null; onDismissTaskError?: () => void;
+  taskError?: string | null; onDismissTaskError?: () => void; askPending?: boolean;
   messages: ChatEntry[]; tokensPerSec: number; llmOnline: boolean; compact: boolean;
   onOpenDesktop: () => void; modeSwitching?: boolean; modeError?: string; taskOutcome?: string;
   onToggleCompact: () => void; onToggleMute: () => void; onOpenTerminal: () => void;
   onStopSpeech: (id: string) => void;
-  onOpenSettings: () => void; onCancel: () => void; onSend: (text: string) => boolean | void;
+  onOpenSettings: () => void; onCancel: () => void; onSend: (text: string) => boolean | void | Promise<boolean>;
 }
 
 const readable = (s: string) => s.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
@@ -91,11 +91,17 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
   const lastUser = [...p.messages].reverse().find(m=>m.role==='user');
   const activity = p.liveSteps.length ? p.liveSteps.slice(-6).map((s,i)=>({key:`s-${i}`,tool:s.tool,status:s.status})) :
     p.audit.filter(a=>a.event_type==='tool_call' && a.tool_name).slice(0,5).map(a=>({key:String(a.id),tool:a.tool_name!,status:a.decision||'unknown'}));
-  const canSend = p.connected && !locked && !busy;
+  const canSend = p.connected && !locked && !busy && !p.askPending;
   const micLabel = !p.connected ? 'Microphone status unknown' : p.voice.muted ? 'Unmute microphone' : 'Mute microphone';
   function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (canSend && command.trim() && p.onSend(command.trim()) !== false) setCommand('');
+    if (!canSend || !command.trim()) return;
+    const submitted = command;
+    // Retain the text until the matching receipt says admission succeeded.
+    // An asynchronous response must not erase a newer draft.
+    void Promise.resolve(p.onSend(submitted.trim())).then(accepted => {
+      if (accepted !== false) setCommand(current => current === submitted ? '' : current);
+    });
   }
   return <main className={`vision-command-deck ${p.compact?'vision-compact':''}`}>
     <header className="deck-header">
@@ -139,7 +145,7 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
           {playback && <button key={playback} type="button" className="stop-task" onClick={() => p.onStopSpeech(playback)}>Stop speaking</button>}
         </div>}
         <form className="command-entry" onSubmit={submit}>
-          <Mic size={18}/><input aria-label="Ask Vision" placeholder={!p.connected?'Waiting for Vision Core…':busy?'Task in progress…':'Ask Vision to do anything supported…'} value={command} onChange={e=>setCommand(e.target.value)} disabled={!canSend} maxLength={4000}/>
+          <Mic size={18}/><input aria-label="Ask Vision" placeholder={!p.connected?'Waiting for Vision Core…':busy?'Task in progress…':p.askPending?'Confirming request…':'Ask Vision to do anything supported…'} value={command} onChange={e=>setCommand(e.target.value)} disabled={!canSend} maxLength={4000}/>
           <button title="Send command" aria-label="Send command" type="submit" disabled={!canSend||!command.trim()}><Send size={18}/></button>
         </form>
         <div className="quick-actions">

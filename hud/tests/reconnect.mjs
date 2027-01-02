@@ -27,7 +27,7 @@ try {
     };
     const integrity = {verified:true,enforced:true};
     const voice = {enabled:true,muted:false,state:'wake_listening',audio_available:true};
-    window.hello = {type:'hello',session_id:'default',integrity,voice,pending_approvals:[],task_progress:{state:'idle'}};
+    window.hello = {type:'hello',session_id:'default',ask_receipts:true,integrity,voice,pending_approvals:[],task_progress:{state:'idle'}};
     window.fetch = async (url, init) => {
       if (init?.method === 'POST') window.posts.push(url);
       if (url === '/api/status') {
@@ -90,7 +90,15 @@ try {
   assert.equal(await command.inputValue(), 'draft');
   assert.equal(await page.evaluate(() => window.sent.length),1, 'no automatic replay');
   await command.press('Enter');
-  assert.deepEqual(await page.evaluate(() => window.sent.at(-1)),{type:'ask',text:'draft',source:'text'});
+  const firstAsk = await page.evaluate(() => window.sent.at(-1));
+  assert.deepEqual({...firstAsk,request_id:undefined},{type:'ask',text:'draft',source:'text',request_id:undefined});
+  assert.match(firstAsk.request_id,/^[0-9a-f]{32}$/);
+  assert(await command.isDisabled());
+  assert.equal(await command.inputValue(),'draft','do not erase before matching receipt');
+  await page.evaluate(() => window.links.at(-1).receive({type:'ask_ack',request_id:'9'.repeat(32),accepted:true}));
+  assert(await command.isDisabled(),'unrelated receipt cannot settle pending ask');
+  await page.evaluate(id => window.links.at(-1).receive({type:'ask_ack',request_id:id,accepted:true}),firstAsk.request_id);
+  await page.waitForFunction(() => document.querySelector('[aria-label="Ask Vision"]').value === '');
   assert.deepEqual(await page.evaluate(() => window.posts),[]);
   const status = page.locator('.core-status');
   const elapsed = page.getByTestId('inference-elapsed');
@@ -273,13 +281,18 @@ try {
   assert(await command.isEnabled());
   await command.fill('Another local request');
   await command.press('Enter');
-  assert.deepEqual(await page.evaluate(() => window.sent.at(-1)),
-    {type:'ask',text:'Another local request',source:'text'});
+  const rejectedAsk = await page.evaluate(() => window.sent.at(-1));
+  assert.deepEqual({...rejectedAsk,request_id:undefined},
+    {type:'ask',text:'Another local request',source:'text',request_id:undefined});
   const sendsBeforeReject = await page.evaluate(() => window.sent.length);
-  await receive({type:'error',message:'Vision is busy. Stop current task or try again shortly.'});
+  // Pending request guard covers stale UI events within a React render.
+  await page.evaluate(() => document.querySelector('form.command-entry').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})));
+  assert.equal(await page.evaluate(() => window.sent.length),sendsBeforeReject);
+  await receive({type:'ask_ack',request_id:rejectedAsk.request_id,accepted:false,message:'Vision is busy. Stop current task or try again shortly.'});
   const taskError = page.getByRole('alert').getByText('Vision is busy. Stop current task or try again shortly.',{exact:true});
   await taskError.waitFor();
   assert(await command.isEnabled(),'rejection must allow a new manual request');
+  assert.equal(await command.inputValue(),'Another local request','rejected text remains editable');
   assert.equal(await page.evaluate(() => window.sent.length),sendsBeforeReject,'no automatic resubmit');
   await page.getByRole('button',{name:'Dismiss error'}).click();
   await taskError.waitFor({state:'hidden'});
@@ -292,8 +305,48 @@ try {
   await receive({type:'reply',text:'Accepted result.',task_status:'answered'});
   await receive({type:'state',state:'idle'});
 
+  await command.fill('Ambiguous delivery');
+  await command.press('Enter');
+  const ambiguous = await page.evaluate(() => window.sent.at(-1));
+  const sendsBeforeDisconnect = await page.evaluate(() => window.sent.length);
   await page.evaluate(() => window.links.at(-1).close());
   await timing.waitFor({state:'hidden'});
+  await page.waitForFunction(() => window.links.length === 5);
+  await page.evaluate(() => {
+    const ws = window.links.at(-1);
+    ws.open();
+    ws.receive({...window.hello,session_id:'another-session',task_progress:{state:'idle'}});
+  });
+  await page.getByRole('alert').getByText('Vision could not confirm the submitted request. Check task activity before retrying.',{exact:true}).waitFor();
+  assert.equal(await command.inputValue(),'Ambiguous delivery');
+  assert.equal(await page.evaluate(() => window.sent.length),sendsBeforeDisconnect,'no reconnect replay');
+  await receive({type:'ask_ack',request_id:ambiguous.request_id,accepted:true});
+  assert.equal(await command.inputValue(),'Ambiguous delivery','late ack ignored after disconnect');
+
+  await command.fill('No acknowledgement');
+  await command.press('Enter');
+  const timed = await page.evaluate(() => window.sent.at(-1));
+  const sendsBeforeTimeout = await page.evaluate(() => window.sent.length);
+  assert(await command.isDisabled());
+  await page.getByRole('button',{name:'Dismiss error'}).click();
+  await page.waitForFunction(() => !document.querySelector('[aria-label="Ask Vision"]').disabled,{},{timeout:7000});
+  await page.getByRole('alert').getByText('Vision could not confirm the submitted request. Check task activity before retrying.',{exact:true}).waitFor();
+  assert.equal(await command.inputValue(),'No acknowledgement');
+  assert.equal(await page.evaluate(() => window.sent.length),sendsBeforeTimeout,'no timeout replay');
+  await receive({type:'ask_ack',request_id:timed.request_id,accepted:true});
+  assert.equal(await command.inputValue(),'No acknowledgement','late timeout receipt ignored');
+
+  await page.evaluate(() => window.links.at(-1).close());
+  await page.waitForFunction(() => window.links.length === 6);
+  await page.evaluate(() => {
+    const ws = window.links.at(-1);
+    ws.open();
+    ws.receive({...window.hello,ask_receipts:false,session_id:'another-session',task_progress:{state:'idle'}});
+  });
+  await command.fill('Legacy local request');
+  await command.press('Enter');
+  assert.deepEqual(await page.evaluate(() => window.sent.at(-1)),{type:'ask',text:'Legacy local request',source:'text'});
+  await page.waitForFunction(() => document.querySelector('[aria-label="Ask Vision"]').value === '');
   assert.deepEqual(errors,[]);
   console.log('PASS: handshake, mute/poll ordering, disconnect, approval cleanup, reconnect, draft delivery, playback-scoped stops and inference progress cleanup');
 } finally {
