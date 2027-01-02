@@ -14,6 +14,9 @@ spec = importlib.util.spec_from_file_location("download_vision", SCRIPTS / "down
 downloader = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(downloader)
 ISO = downloader.ISO
+PUBLIC = "https://github.com/urstrrulyasad/AI-Operating-System-/releases/download/"
+TAG_API = "https://api.github.com/repos/urstrrulyasad/AI-Operating-System-/releases/tags/"
+DEV = PUBLIC + "vision-dev/"
 
 
 def split(tmp_path):
@@ -81,7 +84,7 @@ def test_reconstruct_validates_order_hashes_and_preserves_other_files(tmp_path, 
     assert out.read_bytes() == b"existing"
 
 
-def fake_release(tmp_path, monkeypatch):
+def fake_release(tmp_path, monkeypatch, tag="vision-dev"):
     original, parts, _ = split(tmp_path)
     content = original.read_bytes()
     (parts / "BUILD_INFO.json").write_text(json.dumps({
@@ -91,14 +94,15 @@ def fake_release(tmp_path, monkeypatch):
     assets, responses, requests = [], {}, []
     for index, path in enumerate(sorted(parts.iterdir()), 1):
         raw = path.read_bytes()
-        responses[f"/assets/{index}"] = raw
-        assets.append({"name": path.name, "size": len(raw), "id": index, "state": "uploaded",
+        url = PUBLIC + tag + "/" + path.name
+        responses[url] = raw
+        assets.append({"name": path.name, "browser_download_url": url, "size": len(raw), "id": index, "state": "uploaded",
                        "digest": "sha256:" + hashlib.sha256(raw).hexdigest()})
 
     def get(endpoint, accept):
         requests.append(endpoint)
-        if endpoint == "/tags/vision-dev":
-            return io.BytesIO(json.dumps({"tag_name": "vision-dev", "draft": False,
+        if endpoint == TAG_API + tag:
+            return io.BytesIO(json.dumps({"tag_name": tag, "draft": False,
                                           "target_commitish": "a" * 40, "assets": assets}).encode())
         return io.BytesIO(responses[endpoint])
 
@@ -109,7 +113,7 @@ def fake_release(tmp_path, monkeypatch):
 def test_interrupted_download_reuses_only_verified_parts(tmp_path, monkeypatch):
     content, assets, responses, requests = fake_release(tmp_path, monkeypatch)
     info, digest, parts = downloader.release("vision-dev")
-    first, last = [f"/assets/{p['id']}" for p in parts]
+    first, last = [DEV + p["name"] for p in parts]
     assert first not in requests and last not in requests
     dest = tmp_path / "output"
     saved = responses[last]
@@ -141,20 +145,20 @@ def test_mixed_release_fails_before_image_download(tmp_path, monkeypatch):
     part["digest"] = "sha256:" + "1" * 64
     with pytest.raises(ValueError, match="checksums"):
         downloader.release("vision-dev")
-    assert f"/assets/{part['id']}" not in requests
+    assert DEV + part["name"] not in requests
 
 
 def test_metadata_only_then_single_image_cli(tmp_path, monkeypatch):
     content, assets, responses, requests = fake_release(tmp_path, monkeypatch)
     assets[:] = [a for a in assets if a["name"] in {"BUILD_INFO.json", "SHA256SUMS"}]
-    assets.append({"name": ISO, "size": len(content), "id": 100, "state": "uploaded",
+    assets.append({"name": ISO, "browser_download_url": DEV + ISO, "size": len(content), "id": 100, "state": "uploaded",
                    "digest": "sha256:" + hashlib.sha256(content).hexdigest()})
-    responses["/assets/100"] = content
+    responses[DEV + ISO] = content
     output = tmp_path / "cli result"
     argv = ["download-vision.py", "--output-dir", str(output)]
     monkeypatch.setattr(downloader.sys, "argv", argv + ["--check"])
     assert downloader.main() == 0
-    assert "/assets/100" not in requests and not output.exists()
+    assert DEV + ISO not in requests and not output.exists()
     monkeypatch.setattr(downloader.sys, "argv", argv)
     assert downloader.main() == 0
     assert (output / ISO).read_bytes() == content
@@ -187,7 +191,7 @@ def test_pinned_rolling_digest_refuses_changed_release_before_iso_download(tmp_p
     argv = ["download-vision.py", "--output-dir", str(dest), "--expected-sha256"]
     monkeypatch.setattr(downloader.sys, "argv", argv + ["0" * 64])
     assert downloader.main() == 1
-    assert all(f"/assets/{p['id']}" not in requests for p in parts)
+    assert all(DEV + p["name"] not in requests for p in parts)
     assert not dest.exists()
     monkeypatch.setattr(downloader.sys, "argv", argv + [hashlib.sha256(content).hexdigest()])
     assert downloader.main() == 0
@@ -207,3 +211,50 @@ def test_retained_verification_rejects_nonfiles_and_links(tmp_path):
         pytest.skip("Symlinks unavailable")
     with pytest.raises(ValueError, match="regular ISO"):
         downloader.verify_local(link, digest)
+
+
+@pytest.mark.parametrize("tag", ["vision-dev", "v1.2.3-rc.1"])
+def test_check_uses_one_api_lookup_and_only_public_metadata(tmp_path, monkeypatch, tag):
+    content, assets, _, requests = fake_release(tmp_path, monkeypatch, tag)
+    for item in assets:
+        item["public_url"] = "https://example.org/untrusted"
+    monkeypatch.setattr(downloader.sys, "argv", [
+        "download-vision.py", "--tag", tag, "--check",
+        "--expected-sha256", hashlib.sha256(content).hexdigest(),
+    ])
+    assert downloader.main() == 0
+    assert requests == [TAG_API + tag] + [PUBLIC + tag + "/" + name for name in (
+        "BUILD_INFO.json", "SHA256SUMS", "ISO_PARTS_MANIFEST.txt", "PART_SHA256SUMS"
+    )]
+
+
+@pytest.mark.parametrize("url", [
+    None, "https://example.org/BUILD_INFO.json", DEV + "../BUILD_INFO.json",
+    PUBLIC + "v1/BUILD_INFO.json", DEV + "SHA256SUMS", DEV + "BUILD_INFO.json?redirect=1",
+])
+def test_public_url_mismatch_refused_before_transfer(tmp_path, monkeypatch, url):
+    _, assets, _, requests = fake_release(tmp_path, monkeypatch)
+    next(a for a in assets if a["name"] == "BUILD_INFO.json")["browser_download_url"] = url
+    with pytest.raises(ValueError, match="public release URL"):
+        downloader.release("vision-dev")
+    assert requests == [TAG_API + "vision-dev"]
+
+
+def test_changed_public_metadata_refused_without_retry(tmp_path, monkeypatch):
+    _, _, responses, requests = fake_release(tmp_path, monkeypatch)
+    url = DEV + "SHA256SUMS"
+    responses[url] = b"x" * len(responses[url])
+    monkeypatch.setattr(downloader.sys, "argv", ["download-vision.py", "--check"])
+    assert downloader.main() == 1
+    assert requests == [TAG_API + "vision-dev", DEV + "BUILD_INFO.json", url]
+
+
+@pytest.mark.parametrize("url", [
+    "http://release-assets.githubusercontent.com/file",
+    "https://release-assets.githubusercontent.com.example.org/file",
+    "https://github.com/other/repo",
+])
+def test_public_asset_redirects_remain_restricted(url):
+    req = downloader.Request(DEV + "BUILD_INFO.json")
+    with pytest.raises(ValueError, match="Unexpected release download location"):
+        downloader.GitHubOnly().redirect_request(req, None, 302, "", {}, url)
