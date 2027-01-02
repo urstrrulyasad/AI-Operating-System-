@@ -19,6 +19,7 @@ import type {
 // display arbitrary internal exception or model text.
 const visibleDaemonErrors = new Set([
   'Voice microphone is muted.',
+  'Vision execution is locked.',
   'Vision is busy. Stop current task or try again shortly.',
   'Rate limit exceeded.',
   'Could not persist microphone privacy setting.',
@@ -39,6 +40,9 @@ export function useVisionWS() {
   const inferenceAllowed = useRef(false);
   const cancelled = useRef(false);
   const noticeSession = useRef<string | null>(null);
+  const askReceipts = useRef(false);
+  const pendingAsk = useRef<{id: string; socket: WebSocket; timer: number; resolve: (accepted: boolean) => void} | null>(null);
+  const [askPending, setAskPending] = useState(false);
   const [receiptWarning, setReceiptWarning] = useState(false);
   const [taskError, setTaskError] = useState<string | null>(null);
   const [inferenceProgress, setInferenceProgress] = useState<InferenceProgress | null>(null);
@@ -73,6 +77,17 @@ export function useVisionWS() {
   const [theme, setTheme] = useState<HudTheme>('jarvis-cyan');
   const [liveSteps, setLiveSteps] = useState<ToolStep[]>([]);
   const [taskOutcome, setTaskOutcome] = useState('idle');
+
+  const finishAsk = useCallback((accepted: boolean, error?: string) => {
+    const pending = pendingAsk.current;
+    if (!pending) return;
+    pendingAsk.current = null;
+    window.clearTimeout(pending.timer);
+    setAskPending(false);
+    if (error) setTaskError(error);
+    pending.resolve(accepted);
+  }, []);
+  const uncertainAsk = 'Vision could not confirm the submitted request. Check task activity before retrying.';
 
   const refreshSidePanels = useCallback(async () => {
     const ws = session.current;
@@ -154,6 +169,7 @@ export function useVisionWS() {
                 setTaskError(null);
               }
               noticeSession.current = owner;
+              askReceipts.current = msg.ask_receipts === true;
               session.current = ws;
               setConnected(true);
               void refreshSidePanels();
@@ -205,6 +221,13 @@ export function useVisionWS() {
                 audio_available: typeof msg.audio_available === 'boolean' ? msg.audio_available : msg.state === 'audio_unavailable' ? false : prev.audio_available,
               }));
               break;
+            case 'ask_ack': {
+              const pending = pendingAsk.current;
+              if (!pending || pending.socket !== ws || pending.id !== msg.request_id
+                  || typeof msg.accepted !== 'boolean') break;
+              finishAsk(msg.accepted, msg.accepted ? undefined : safeDaemonError(msg.message));
+              break;
+            }
             case 'user_message':
               setTaskError(null);
               cancelled.current = false;
@@ -315,6 +338,8 @@ export function useVisionWS() {
         if (!current()) return;
         window.clearTimeout(handshake);
         pendingPoll.current?.abort();
+        if (pendingAsk.current?.socket === ws) finishAsk(false, uncertainAsk);
+        askReceipts.current = false;
         session.current = null;
         wsRef.current = null;
         inferenceAllowed.current = false;
@@ -339,23 +364,39 @@ export function useVisionWS() {
       window.clearTimeout(timer);
       window.clearTimeout(handshake);
       pendingPoll.current?.abort();
+      finishAsk(false);
       session.current = null;
       window.clearInterval(poll);
       wsRef.current?.close();
     };
-  }, [refreshSidePanels]);
+  }, [refreshSidePanels, finishAsk]);
 
   const sendPrompt = useCallback((text: string, source: 'text' | 'voice' = 'text') => {
     const trimmed = text.trim();
     const ws = session.current;
-    if (!trimmed || ws?.readyState !== WebSocket.OPEN) return false;
+    if (!trimmed || ws?.readyState !== WebSocket.OPEN || pendingAsk.current) return false;
     inferenceAllowed.current = false;
     setInferenceProgress(null);
     setInferenceTiming(null);
     setTokensPerSec(0);
-    ws.send(JSON.stringify({ type: 'ask', text: trimmed, source }));
-    return true;
-  }, []);
+    if (!askReceipts.current) {
+      // Compatible with older daemons; previously shipped protocol had
+      // only a socket write acknowledgement.
+      try { ws.send(JSON.stringify({ type: 'ask', text: trimmed, source })); }
+      catch { setTaskError(uncertainAsk); return false; }
+      return true;
+    }
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    return new Promise<boolean>(resolve => {
+      const timer = window.setTimeout(() => {
+        if (pendingAsk.current?.id === id) finishAsk(false, uncertainAsk);
+      }, 5000);
+      pendingAsk.current = {id, socket: ws, timer, resolve};
+      setAskPending(true);
+      try { ws.send(JSON.stringify({ type: 'ask', text: trimmed, source, request_id: id })); }
+      catch { finishAsk(false, uncertainAsk); }
+    });
+  }, [finishAsk]);
 
   const resolveApproval = useCallback((approvalId: string, approved: boolean) => {
     const ws = session.current;
@@ -407,6 +448,7 @@ export function useVisionWS() {
     taskOutcome,
     receiptWarning,
     taskError,
+    askPending,
     dismissTaskError: () => setTaskError(null),
     dismissReceiptWarning: () => setReceiptWarning(false),
     approvals,

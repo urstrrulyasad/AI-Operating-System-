@@ -57,3 +57,8 @@ The HUD explicitly displays known daemon admission and microphone errors,
 rather than silently leaving the previous response visible as if the submission
 succeeded. Unrecognized error messages receive generic guidance; no command
 is replayed automatically. A new accepted turn or session clears the notice.
+When the daemon advertises request receipts, a typed command remains in the HUD
+until the originating socket receives its matching admission receipt. This
+receipt is not task completion; rejected or unconfirmed commands retain the
+draft without resubmission. Waiting for a receipt is bounded to five seconds.
+Older daemons retain their previous submission behavior.

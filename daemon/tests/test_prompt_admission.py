@@ -111,3 +111,38 @@ def test_disconnected_hud_work_can_be_stopped_and_slots_reused(tmp_path):
         assert response.status_code == 200
         assert response.json()["reply"] == "New turn."
         assert len(seen) == 2
+
+
+def test_correlated_hud_receipt_is_private_to_originating_socket(tmp_path, monkeypatch):
+    monkeypatch.setattr("vision_daemon.main.RATE_LIMIT_PER_MIN", 1)
+    app = _make_app(tmp_path, [])
+    seen = []
+
+    async def complete(messages):
+        seen.append(messages[-1]["content"])
+        await asyncio.sleep(30)
+        return LLMResponse({"type": "reply", "text": "Never delivered."}, "{}")
+
+    app.state.agent.llm.complete = complete
+    with TestClient(app) as client, client.websocket_connect("/ws") as first, client.websocket_connect("/ws") as second:
+        assert first.receive_json()["ask_receipts"] is True
+        assert second.receive_json()["ask_receipts"] is True
+        first_id, second_id = "1" * 32, "2" * 32
+        first.send_json({"type": "ask", "text": "Describe the first unusual topic", "request_id": first_id})
+        assert receive_type(first, "ask_ack") == {"type": "ask_ack", "request_id": first_id, "accepted": True}
+        wait_started(seen)
+        # Same-session peer observes task progress, never the first receipt.
+        second.send_json({"type": "ask", "text": "Describe the second unusual topic", "request_id": second_id})
+        assert receive_type(second, "ask_ack") == {
+            "type": "ask_ack", "request_id": second_id, "accepted": False,
+            "message": "Rate limit exceeded.",
+        }
+        first.send_json({"type": "cancel"})
+        # A leaked rejection would precede the old task's cancelled reply.
+        while True:
+            event = first.receive_json()
+            assert event["type"] != "ask_ack"
+            if event["type"] == "reply":
+                assert event["task_status"] == "cancelled"
+                break
+        assert len(seen) == 1

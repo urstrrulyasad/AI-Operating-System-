@@ -658,6 +658,7 @@ def create_app(
             await websocket.send_json(
                 {
                     "type": "hello",
+                    "ask_receipts": True,
                     "version": __version__,
                     "session_id": session_id,
                     "model_id": cfg.model.id,
@@ -673,18 +674,36 @@ def create_app(
                 data = await websocket.receive_json()
                 mtype = data.get("type")
                 if mtype == "ask" and data.get("text"):
+                    request_id = data.get("request_id")
+                    correlated = (isinstance(request_id, str) and len(request_id) == 32
+                                  and all(c in "0123456789abcdef" for c in request_id))
+
+                    async def reject_ask(message: str) -> None:
+                        if correlated:
+                            await websocket.send_json({"type": "ask_ack", "request_id": request_id,
+                                                       "accepted": False, "message": message})
+                        else:
+                            await websocket.send_json({"type": "error", "message": message})
+
                     if _integrity_locked():
                         await websocket.send_json({"type": "integrity_alert", "report": integrity.to_dict()})
+                        if correlated:
+                            await reject_ask("Vision execution is locked.")
                         continue
                     if data.get("source") == "voice" and voice_status["muted"]:
-                        await websocket.send_json({"type": "error", "message": "Voice microphone is muted."})
+                        await reject_ask("Voice microphone is muted.")
                         continue
                     rejection = prompt_rejection()
                     if rejection:
-                        await websocket.send_json({"type": "error", "message": rejection[1]})
+                        await reject_ask(rejection[1])
                         continue
                     start_prompt(str(data["text"])[:4000], session_id=session_id,
                                  source=str(data.get("source", "text")))
+                    if correlated:
+                        # Admission only, never execution success. Send only to
+                        # the originating socket, not other HUDs in its session.
+                        await websocket.send_json({"type": "ask_ack", "request_id": request_id,
+                                                   "accepted": True})
                 elif mtype == "approval":
                     if _integrity_locked():
                         continue
