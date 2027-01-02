@@ -77,6 +77,28 @@ rolling build may need more space. If a cached part fails verification,
 start in a fresh folder. After success, keep `vision-os-amd64.iso`; the
 `.vision-downloads` cache is no longer needed.
 
+### Retain a previously tested preview for recovery
+
+The rolling preview is replaced by newer builds. Keep a previously tested ISO
+in a separate folder, and record its full SHA-256 and commit in a trusted
+location separately from the image. A recorded digest pins the exact bytes,
+not publisher identity. To refuse a changed download, add
+`--expected-sha256 <recorded-digest>` to the download command above.
+
+Before using the retained ISO to recover from an incompatible new preview,
+verify it locally with Python 3.11+ (no internet or packages required):
+
+```bash
+python3 scripts/download-vision.py --verify-local ./previous/vision-os-amd64.iso --expected-sha256 <recorded-digest>
+```
+
+On Windows use `py -3` instead of `python3`. Substitute the actual 64-digit
+hexadecimal digest, without angle brackets. If verification fails, do not
+flash the image. The tool never writes to the retained file or USB. See the
+[USB boot guide](docs/USB_BOOT_GUIDE.md) to boot the verified older image;
+this is **not** an in-place system rollback, data restoration, or signature
+verification. Keep separate backups of personal data.
+
 ### Manual download (also works if GitHub API limits are reached)
 
 1. Open [Releases](https://github.com/urstrrulyasad/AI-Operating-System-/releases).
