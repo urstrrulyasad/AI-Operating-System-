@@ -29,6 +29,16 @@ to request the small overlay.
 2. With Vision idle, run `vision-benchmark --runs 3 --tokens 96`.
    Save the JSON output. Decode rate is from llama-server's actual timing,
    distinct from prompt evaluation and end-to-end latency. Warm-up is discarded.
+   Optionally run `vision-benchmark --stream-timing --runs 3 --tokens 96`
+   on an idle Linux system. This separate mode measures request start to first
+   nonblank assistant content event and to the terminal completed SSE event
+   using a monotonic clock. Output is timing-only (no prompts, text, reasoning,
+   tool data or model identifier); the warm-up is discarded, and a token-cap
+   finish is recorded as `length`. The loopback request has byte and wall-time
+   bounds, and malformed or incomplete streams yield no report. This is
+   model-transport latency, not time to an independently validated HUD reply or
+   spoken response; tool steps, assistant validation, rendering and TTS are
+   not included. Existing default decode-rate benchmark and CI are unchanged.
 3. Repeat on AC and battery (restart the model service after changing power state
    to apply the automatically selected launch-time profile). Check idle CPU,
    interactive latency, sustained thermals, RAM, and 1h/8h/24h stability.
