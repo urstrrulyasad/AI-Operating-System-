@@ -43,7 +43,7 @@ def test_new_ptt_discards_old_wake_turn(tmp_path, monkeypatch, preempt_at):
     monkeypatch.setattr(voice, "get_source_state", lambda _: (True, False, "OK"))
     stt = Mock()
     stt.available.return_value = True
-    monkeypatch.setattr(voice, "discover_stt_backend", lambda _: stt)
+    monkeypatch.setattr(voice, "InterruptibleSTT", lambda _: stt)
     tts = Mock()
     monkeypatch.setattr(voice, "PiperTTS", lambda *a, **kw: tts)
     wake = Mock()
@@ -95,7 +95,7 @@ def test_new_ptt_discards_old_wake_turn(tmp_path, monkeypatch, preempt_at):
     monkeypatch.setattr(voice, "PCMStream", SyntheticStream)
 
     recognized = []
-    def transcribe(_path, hotwords=None):
+    def transcribe(_path, hotwords=None, cancelled=None):
         index = len(recognized)
         recognized.append(hotwords)
         if index == 0:
