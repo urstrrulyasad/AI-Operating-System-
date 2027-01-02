@@ -29,6 +29,16 @@ const safeDaemonError = (message: unknown): string =>
   typeof message === 'string' && visibleDaemonErrors.has(message) ? message
     : 'Vision reported an error. Check task activity before retrying.';
 
+type ReceiptNotice = { id: string | null; ttlMs: number };
+const parseReceiptNotice = (value: unknown): ReceiptNotice | null => {
+  if (!value || typeof value !== 'object') return null;
+  const notice = value as {id?: unknown; ttl_ms?: unknown};
+  return typeof notice.id === 'string' && /^[0-9a-f]{32}$/.test(notice.id)
+    && typeof notice.ttl_ms === 'number' && Number.isSafeInteger(notice.ttl_ms)
+    && notice.ttl_ms > 0 && notice.ttl_ms <= 600_000
+    ? {id:notice.id, ttlMs:notice.ttl_ms} : null;
+};
+
 export function useVisionWS() {
   const wsRef = useRef<WebSocket | null>(null);
   // Only a socket that sent its initial daemon snapshot owns the controls.
@@ -43,7 +53,24 @@ export function useVisionWS() {
   const askReceipts = useRef(false);
   const pendingAsk = useRef<{id: string; socket: WebSocket; timer: number; resolve: (accepted: boolean) => void} | null>(null);
   const [askPending, setAskPending] = useState(false);
-  const [receiptWarning, setReceiptWarning] = useState(false);
+  const receiptNotices = useRef(false);
+  const receiptNoticeRef = useRef<ReceiptNotice | null>(null);
+  const receiptTimer = useRef<number | undefined>(undefined);
+  const [receiptNotice, setReceiptNotice] = useState<ReceiptNotice | null>(null);
+  const updateReceiptNotice = useCallback((notice: ReceiptNotice | null) => {
+    window.clearTimeout(receiptTimer.current);
+    receiptNoticeRef.current = notice;
+    setReceiptNotice(notice);
+    if (notice) {
+      // Expiry is bounded even with no further daemon events.
+      receiptTimer.current = window.setTimeout(() => {
+        if (receiptNoticeRef.current === notice) {
+          receiptNoticeRef.current = null;
+          setReceiptNotice(null);
+        }
+      }, notice.ttlMs);
+    }
+  }, []);
   const [taskError, setTaskError] = useState<string | null>(null);
   const [inferenceProgress, setInferenceProgress] = useState<InferenceProgress | null>(null);
   const [inferenceTiming, setInferenceTiming] = useState<InferenceTiming | null>(null);
@@ -165,11 +192,15 @@ export function useVisionWS() {
               // session. Unknown/missing identity never carries it forward.
               const owner = typeof msg.session_id === 'string' && msg.session_id ? msg.session_id : null;
               if (!owner || noticeSession.current !== owner) {
-                setReceiptWarning(false);
+                updateReceiptNotice(null);
                 setTaskError(null);
               }
               noticeSession.current = owner;
               askReceipts.current = msg.ask_receipts === true;
+              receiptNotices.current = msg.receipt_notices === true;
+              if (receiptNotices.current && owner) {
+                updateReceiptNotice(parseReceiptNotice(msg.task_progress?.receipt_warning));
+              }
               session.current = ws;
               setConnected(true);
               void refreshSidePanels();
@@ -263,7 +294,10 @@ export function useVisionWS() {
             }
             case 'reply': {
               if (msg.outcome_unknown === true && noticeSession.current !== null
-                  && msg.session_id === noticeSession.current) setReceiptWarning(true);
+                  && msg.session_id === noticeSession.current) {
+                const notice = receiptNotices.current ? parseReceiptNotice(msg.receipt_warning) : null;
+                updateReceiptNotice(notice || {id:null,ttlMs:600_000});
+              }
               inferenceAllowed.current = false;
               setInferenceProgress(null);
               setTaskOutcome(String(msg.task_status || 'answered'));
@@ -285,6 +319,10 @@ export function useVisionWS() {
               refreshSidePanels();
               break;
             }
+            case 'receipt_warning_dismissed':
+              if (msg.session_id === noticeSession.current && typeof msg.id === 'string'
+                  && receiptNoticeRef.current?.id === msg.id) updateReceiptNotice(null);
+              break;
             case 'approval_request':
               setApprovals((prev) => [...prev, msg.approval as PendingApproval]);
               break;
@@ -365,11 +403,12 @@ export function useVisionWS() {
       window.clearTimeout(handshake);
       pendingPoll.current?.abort();
       finishAsk(false);
+      window.clearTimeout(receiptTimer.current);
       session.current = null;
       window.clearInterval(poll);
       wsRef.current?.close();
     };
-  }, [refreshSidePanels, finishAsk]);
+  }, [refreshSidePanels, finishAsk, updateReceiptNotice]);
 
   const sendPrompt = useCallback((text: string, source: 'text' | 'voice' = 'text') => {
     const trimmed = text.trim();
@@ -446,11 +485,24 @@ export function useVisionWS() {
     messages,
     liveSteps,
     taskOutcome,
-    receiptWarning,
+    receiptWarning: receiptNotice !== null,
     taskError,
     askPending,
     dismissTaskError: () => setTaskError(null),
-    dismissReceiptWarning: () => setReceiptWarning(false),
+    dismissReceiptWarning: () => {
+      // A click from a previous render must not dismiss a newly arrived
+      // warning. A server notice clears only after its exact acknowledgement.
+      if (!receiptNotice || receiptNoticeRef.current !== receiptNotice) return;
+      const ws = session.current;
+      if (receiptNotice.id && receiptNotices.current) {
+        if (ws?.readyState === WebSocket.OPEN) {
+          try { ws.send(JSON.stringify({type:'dismiss_receipt_warning',id:receiptNotice.id})); }
+          catch { /* Keep the notice until confirmed or expired. */ }
+        }
+      } else {
+        updateReceiptNotice(null);
+      }
+    },
     approvals,
     reminders,
     audit,
