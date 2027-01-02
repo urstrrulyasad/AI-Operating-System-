@@ -1,0 +1,19 @@
+[Unit]
+Description=Vision OS Background CPU & Hardware Driver Setup (Installed System Only)
+After=network-online.target graphical.target
+Wants=network-online.target
+ConditionPathExists=!/run/live/medium
+ConditionPathExists=!/usr/local/bin/vision-installer
+ConditionPathExists=!/var/lib/vision/drivers-installed.ok
+ConditionKernelCommandLine=!boot=live
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/vision/auto-driver-setup.sh
+Nice=19
+IOSchedulingClass=idle
+Restart=no
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target

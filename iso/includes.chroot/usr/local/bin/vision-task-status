@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Low-overhead local status stream for Waybar; never receives task content."""
+import json
+import sys
+import time
+import urllib.request
+
+BASE = "http://127.0.0.1:8765"
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def label(state):
+    return {
+        "thinking": "AI working", "executing": "AI working",
+        "awaiting_approval": "AI approval", "speaking": "AI responding",
+        "idle": "AI idle",
+    }.get(state, "AI offline")
+
+
+def once():
+    try:
+        with OPENER.open(BASE + "/api/task-progress", timeout=2) as response:
+            data = json.loads(response.read(1024))
+        print(label(data.get("state") if isinstance(data, dict) else None), flush=True)
+    except (OSError, ValueError):
+        print(label(None), flush=True)
+
+
+def stream():
+    previous = None
+    backoff = 2
+    while True:
+        try:
+            with OPENER.open(BASE + "/api/task-status-stream", timeout=35) as response:
+                while line := response.readline(256):
+                    if not line.startswith(b"data: "):
+                        continue
+                    current = label(line[6:].decode("ascii", errors="replace").strip())
+                    if current != previous:
+                        print(current, flush=True)
+                        previous = current
+                    backoff = 2
+        except (OSError, ValueError):
+            pass
+        offline = label(None)
+        if previous != offline:
+            print(offline, flush=True)
+            previous = offline
+        time.sleep(backoff)
+        backoff = min(15, backoff * 2)
+
+
+if __name__ == "__main__":
+    once() if "--once" in sys.argv else stream()

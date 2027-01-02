@@ -96,6 +96,7 @@ export interface VoiceStatus {
   enabled: boolean;
   state: string;
   wake_word: string;
+  message?: string | null;
   audio_available: boolean;
   muted: boolean;
 }

@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Vision OS universal GUI automation & screen-reader CLI helper (runs as desktop user)."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+sys.path.insert(0, "/opt/vision/venv/lib/python3.13/site-packages")
+
+from vision_daemon import gui_control  # noqa: E402
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Vision OS universal desktop GUI control")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_ins = sub.add_parser("inspect", help="Read active window UI elements (AT-SPI2 + OCR fallback)")
+    p_ins.add_argument("--no-ocr", action="store_true")
+
+    p_clk = sub.add_parser("click", help="Click screen coordinates")
+    p_clk.add_argument("x", type=int)
+    p_clk.add_argument("y", type=int)
+    p_clk.add_argument("--button", default="left", choices=("left", "right", "middle"))
+    p_clk.add_argument("--double", action="store_true")
+
+    p_el = sub.add_parser("click-element", help="Find UI element by name/OCR text and click it")
+    p_el.add_argument("query")
+    p_el.add_argument("--button", default="left", choices=("left", "right", "middle"))
+    p_el.add_argument("--double", action="store_true")
+
+    p_type = sub.add_parser("type", help="Type text into focused window (blocked on password fields)")
+    p_type.add_argument("text")
+    p_type.add_argument("--submit", action="store_true")
+
+    p_hk = sub.add_parser("hotkey", help="Press validated hotkey chord (e.g. ctrl+s, ctrl+shift+p)")
+    p_hk.add_argument("keys")
+
+    p_scr = sub.add_parser("scroll", help="Scroll active window")
+    p_scr.add_argument("direction", choices=("up", "down", "left", "right"))
+    p_scr.add_argument("--amount", type=int, default=3)
+
+    p_shot = sub.add_parser("screenshot", help="Capture private screenshot PNG")
+    p_shot.add_argument("--out", default=None)
+
+    args = parser.parse_args()
+    if args.cmd == "inspect":
+        res = gui_control.inspect_screen(allow_ocr_fallback=not args.no_ocr)
+    elif args.cmd == "click":
+        res = gui_control.click_xy(args.x, args.y, button=args.button, double=args.double)
+    elif args.cmd == "click-element":
+        res = gui_control.click_element(args.query, button=args.button, double=args.double)
+    elif args.cmd == "type":
+        res = gui_control.type_text(args.text, submit=args.submit)
+    elif args.cmd == "hotkey":
+        res = gui_control.press_hotkey(args.keys)
+    elif args.cmd == "scroll":
+        res = gui_control.scroll(args.direction, args.amount)
+    else:
+        res = gui_control.capture_screenshot_b64_or_path(args.out)
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

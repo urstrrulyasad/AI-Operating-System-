@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Vision Store
+Comment=Search and install verified APT and Flathub Linux applications
+Exec=/usr/local/bin/vision-store
+Icon=/usr/share/vision-desktop/vision-logo.png
+Terminal=false
+Categories=System;PackageManager;
+Keywords=store;apps;software;flatpak;flathub;apt;install;
+StartupNotify=true

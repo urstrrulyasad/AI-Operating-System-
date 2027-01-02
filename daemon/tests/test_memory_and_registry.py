@@ -76,3 +76,19 @@ def test_memory_notes_reminders_and_audit_chain(tmp_path: Path) -> None:
     conn.close()
     valid_after, bad_id = mem.verify_audit_chain()
     assert valid_after is False and bad_id == 1
+
+
+def test_prompt_examples_match_live_registry():
+    import re
+    from jsonschema import Draft202012Validator
+    registry = build_default_registry()
+    prompt = (REPO_ROOT / "llm/prompts/system.md").read_text()
+    examples = re.findall(r"^- (\w+) (\{.*\})$", prompt, re.M)
+    assert len(examples) >= 8
+    for name, args in examples:
+        spec = registry.get(name)
+        assert spec is not None
+        Draft202012Validator(spec.parameters).validate(json.loads(args))
+    catalog = registry.prompt_catalog()
+    assert "system_volume(action*:" in catalog or "system_volume(action:" in catalog
+    assert "I cannot perform that restricted operation" in prompt

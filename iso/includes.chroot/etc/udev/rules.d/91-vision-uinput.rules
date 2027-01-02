@@ -1,0 +1,3 @@
+# Allow desktop users in the `input` group to use /dev/uinput for ydotool
+# (universal Wayland/XWayland pointer & keyboard control under user session).
+KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"
