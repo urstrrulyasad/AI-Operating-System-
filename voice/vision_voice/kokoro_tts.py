@@ -243,12 +243,7 @@ class KokoroTTS:
             proc = self._active_proc
             self._active_proc = None
         if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=1)
+            proc.kill()  # speak_pcm owns wait; do not stall the control loop
 
     def speak_pcm(
         self,
@@ -268,13 +263,15 @@ class KokoroTTS:
         else:
             args = [self.play_cmd, "-f", "S16_LE", "-r", str(sample_rate), "-c", "1", "-"]
 
-        proc = subprocess.Popen(
-            args,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
         with self._proc_lock:
+            if self._cancel.is_set():
+                return False
+            proc = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             self._active_proc = proc
         try:
             assert proc.stdin is not None
@@ -303,9 +300,12 @@ class KokoroTTS:
         voice_id: str = "",
         speed: float = 1.0,
         speaker_target: str = "",
+        cancel_event: threading.Event | None = None,
     ) -> bool:
         """Synthesize and play a single sentence via offline Kokoro."""
         self._cancel.clear()
+        if cancel_event is not None and cancel_event.is_set():
+            return False
         resolved_voice = resolve_kokoro_voice(gender, voice_id)
         try:
             pcm, sr = self.synthesize_pcm16(sentence, voice_id=resolved_voice, speed=speed)

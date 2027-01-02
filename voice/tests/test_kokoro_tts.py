@@ -51,7 +51,7 @@ class _FakeKokoro:
     def interrupt(self) -> None:
         self.interrupted = True
 
-    def speak_sentence(self, sentence: str, *, gender: str = "male", voice_id: str = "", speed: float = 1.0, speaker_target: str = "") -> bool:
+    def speak_sentence(self, sentence: str, *, gender: str = "male", voice_id: str = "", speed: float = 1.0, speaker_target: str = "", cancel_event=None) -> bool:
         self.calls.append((sentence, gender, voice_id, speed))
         return self._succeed
 

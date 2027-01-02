@@ -1,0 +1,116 @@
+"""Exercise local HTTP SSE transport, including cancellation and malformed streams."""
+import asyncio
+import json
+import time
+from dataclasses import replace
+
+import pytest
+
+from vision_daemon.agent import TaskInterrupted, VisionAgent
+from vision_daemon.config import VisionConfig
+from vision_daemon.llm_client import LlamaServerClient, LLMUnavailableError
+
+
+def event(delta="", finish=None, **extra):
+    data = {"choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": finish}], **extra}
+    return ("data: " + json.dumps(data) + "\n\n").encode()
+
+
+class StreamServer:
+    def __init__(self, frames, *, hold=False):
+        self.frames = frames
+        self.hold = hold
+        self.disconnected = asyncio.Event()
+        self.payload = None
+        self.connections = set()
+
+    async def respond(self, reader, writer):
+        self.connections.add(writer)
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            length = next(int(line.split(b":", 1)[1]) for line in headers.split(b"\r\n")
+                          if line.lower().startswith(b"content-length:"))
+            self.payload = json.loads(await reader.readexactly(length))
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+            for frame in self.frames:
+                writer.write(frame)
+                await writer.drain()
+                await asyncio.sleep(.03)
+            if self.hold:
+                assert await reader.read(1) == b""
+                self.disconnected.set()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            self.connections.remove(writer)
+
+    async def __aenter__(self):
+        self.server = await asyncio.start_server(self.respond, "127.0.0.1", 0)
+        config = VisionConfig()
+        config = replace(config, model=replace(config.model, port=self.server.sockets[0].getsockname()[1]))
+        return LlamaServerClient(config)
+
+    async def __aexit__(self, *args):
+        self.server.close()
+        await self.server.wait_closed()
+        for writer in list(self.connections):
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_stream_progress_precedes_validated_reply():
+    observed = []
+    fixture = StreamServer([
+        event('{"type":"reply",'),
+        event('"text":"Hello"}'),
+        event(finish="stop", timings={"predicted_per_second": 12.3}),
+        b"data: [DONE]\n\n",
+    ])
+    async with fixture as client:
+        async def progress(update):
+            observed.append(update)
+        client.on_progress = progress
+        result = await client.complete([])
+    assert fixture.payload["stream"] is True
+    assert result.envelope == {"type":"reply", "text":"Hello"}
+    assert result.tokens_per_sec == 12.3
+    assert observed
+    assert set(observed[0]) == {"type", "elapsed_ms", "chunks_received"}
+    assert observed[0]["elapsed_ms"] < result.latency_ms
+
+
+@pytest.mark.asyncio
+async def test_stop_closes_actual_http_stream_before_generation_finishes():
+    # Hold a potentially actionable but incomplete envelope indefinitely.
+    fixture = StreamServer([event('{"type":"tool_call","name":"file_write",')], hold=True)
+    started = asyncio.Event()
+    async with fixture as client:
+        async def progress(_update):
+            started.set()
+        client.on_progress = progress
+        agent = VisionAgent.__new__(VisionAgent)
+        agent._cancel_event = asyncio.Event()
+        task = asyncio.create_task(agent._interruptible(client.complete([])))
+        await asyncio.wait_for(started.wait(), 2)
+        t = time.monotonic()
+        agent._cancel_event.set()
+        with pytest.raises(TaskInterrupted):
+            await asyncio.wait_for(task, 1)
+        await asyncio.wait_for(fixture.disconnected.wait(), 1)
+        elapsed = time.monotonic() - t
+        print(f"Stop to local HTTP disconnect: {elapsed * 1000:.1f} ms")
+        assert elapsed < 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frames", [
+    [event('{"type":"reply","text":"partial"}')],
+    [event('{"type":"tool_call","name":"file_write","arguments":{}}', finish="length"), b"data: [DONE]\n\n"],
+    [event("secret internal content", finish="stop"), b"data: [DONE]\n\n"],
+    [event('{"type":"tool_call","name":"file_write","arguments":{}', finish="stop"), b"data: [DONE]\n\n"],
+])
+async def test_incomplete_or_invalid_stream_cannot_be_a_reply_or_tool_call(frames):
+    async with StreamServer(frames) as client:
+        with pytest.raises(LLMUnavailableError):
+            await client.complete([])

@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
+from concurrent.futures import Future
 from pathlib import Path
 
 from .kokoro_tts import KokoroTTS, resolve_kokoro_voice
@@ -99,6 +101,8 @@ class PiperTTS:
         self._cancel = threading.Event()
         self._active_proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
+        self._synth_proc: subprocess.Popen[bytes] | None = None
+        self._playback: threading.Thread | None = None
 
     def _ordered_engines(self, preferred: str = "auto") -> list[str]:
         pref = preferred.strip().lower()
@@ -133,13 +137,52 @@ class PiperTTS:
         self._cancel.set()
         self.kokoro.interrupt()
         with self._lock:
-            if self._active_proc and self._active_proc.poll() is None:
-                self._active_proc.terminate()
-                self._active_proc = None
+            for proc in (self._active_proc, self._synth_proc):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()  # private subprocess; worker owns wait/cleanup
+
+    def speak_interruptibly(self, text: str, cancelled: Callable[[], bool]) -> int | None:
+        """Run on the voice control thread. None denotes intentional interruption.
+
+        Native inference may not be preemptible. Leave at most one worker to
+        discard its result, and never reset cancellation until it has exited.
+        """
+        while self._playback and self._playback.is_alive():
+            if cancelled():
+                return None
+            self._playback.join(0.04)
+        if cancelled():
+            return None
+        self._cancel.clear()
+        result: Future[int] = Future()
+
+        def render() -> None:
+            try:
+                result.set_result(self._render(text))
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        self._playback = threading.Thread(target=render, name="vision-speech", daemon=True)
+        self._playback.start()
+        try:
+            while not result.done():
+                self._playback.join(0.04)
+                if cancelled():
+                    self.interrupt()
+                    return None
+            return result.result()
+        finally:
+            if not result.done() and not self._cancel.is_set():
+                self.interrupt()
 
     def speak(self, text: str) -> int:
         """Speak text sentence-by-sentence. Returns number of sentences spoken."""
+        if self._playback:
+            self._playback.join()
         self._cancel.clear()
+        return self._render(text)
+
+    def _render(self, text: str) -> int:
         sentences = split_sentences(text, min_chunk_chars=_MIN_SPEECH_CHUNK_CHARS)
         spoken = 0
         for sentence in sentences:
@@ -167,6 +210,7 @@ class PiperTTS:
                     voice_id=voice_id,
                     speed=speed,
                     speaker_target=speaker_target,
+                    cancel_event=self._cancel,
                 ):
                     self.last_engine = "kokoro"
                     return True
@@ -175,27 +219,35 @@ class PiperTTS:
             if engine == "piper":
                 chosen_model = resolve_voice_model_for_gender(self.voice_model, gender)
                 if self.piper_bin and chosen_model is not None and chosen_model.is_file() and self.play_cmd:
-                    piper_proc = subprocess.Popen(
-                        [self.piper_bin, "--model", str(chosen_model), "--output-raw"],
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    if Path(self.play_cmd).name == "pw-play":
-                        play_args = [self.play_cmd, "--raw", "--rate", "22050", "--channels", "1", "--format", "s16"]
-                        if speaker_target:
-                            play_args.extend(["--target", speaker_target])
-                        play_args.append("-")
-                    else:
-                        play_args = [self.play_cmd, "-f", "S16_LE", "-r", "22050", "-c", "1", "-"]
-                    play_proc = subprocess.Popen(
-                        play_args,
-                        stdin=piper_proc.stdout,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    assert piper_proc.stdin is not None
                     with self._lock:
+                        if self._cancel.is_set():
+                            return False
+                        piper_proc = subprocess.Popen(
+                            [self.piper_bin, "--model", str(chosen_model), "--output-raw"],
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        if Path(self.play_cmd).name == "pw-play":
+                            play_args = [self.play_cmd, "--raw", "--rate", "22050", "--channels", "1", "--format", "s16"]
+                            if speaker_target:
+                                play_args.extend(["--target", speaker_target])
+                            play_args.append("-")
+                        else:
+                            play_args = [self.play_cmd, "-f", "S16_LE", "-r", "22050", "-c", "1", "-"]
+                        try:
+                            play_proc = subprocess.Popen(
+                                play_args,
+                                stdin=piper_proc.stdout,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            assert piper_proc.stdin is not None
+                        except OSError:
+                            piper_proc.kill()
+                            piper_proc.wait()
+                            continue
+                        self._synth_proc = piper_proc
                         self._active_proc = play_proc
                     try:
                         piper_proc.stdin.write((sentence + "\n").encode("utf-8"))
@@ -233,16 +285,19 @@ class PiperTTS:
                                 play_proc.wait(timeout=1)
                         with self._lock:
                             self._active_proc = None
+                            self._synth_proc = None
                 continue
 
             if engine == "espeak" and self.fallback_bin:
                 espeak_voice = "en-gb+f3" if gender == "female" else "en-gb+m3"
-                proc = subprocess.Popen(
-                    [self.fallback_bin, "-v", espeak_voice, "-s", "162", sentence],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
                 with self._lock:
+                    if self._cancel.is_set():
+                        return False
+                    proc = subprocess.Popen(
+                        [self.fallback_bin, "-v", espeak_voice, "-s", "162", sentence],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
                     self._active_proc = proc
                 try:
                     proc.wait(timeout=20)

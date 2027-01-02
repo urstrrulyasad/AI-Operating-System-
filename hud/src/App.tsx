@@ -45,6 +45,7 @@ export const App: React.FC = () => {
         modeSwitching={switchingMode}
         modeError={modeError}
         taskOutcome={vision.taskOutcome}
+        inferenceProgress={vision.inferenceProgress}
         messages={vision.messages}
         tokensPerSec={vision.tokensPerSec}
         llmOnline={vision.llmOnline}

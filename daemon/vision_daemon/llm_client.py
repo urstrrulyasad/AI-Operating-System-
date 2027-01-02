@@ -6,11 +6,12 @@ Supports strict `json_schema` and `gbnf` grammar constraints so tiny CPU LLMs
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import time
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import httpx
 
@@ -34,6 +35,7 @@ class LlamaServerClient:
         self.config = config
         self._schema: dict[str, Any] | None = None
         self._gbnf: str | None = None
+        self.on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._load_constraints()
 
     def _load_constraints(self) -> None:
@@ -53,30 +55,6 @@ class LlamaServerClient:
         except Exception as exc:
             return {"online": False, "error": str(exc), "model_id": self.config.model.id}
 
-    def _extract_json(self, text: str) -> dict[str, Any]:
-        cleaned = text.strip()
-        if cleaned.startswith("```"):
-            lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
-            cleaned = "\n".join(lines).strip()
-        try:
-            parsed = json.loads(cleaned)
-            if isinstance(parsed, dict) and parsed.get("type") in {"tool_call", "reply"}:
-                return parsed
-        except json.JSONDecodeError:
-            pass
-        # Fallback: locate first balanced JSON object inside response.
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end > start:
-            try:
-                parsed = json.loads(cleaned[start : end + 1])
-                if isinstance(parsed, dict) and parsed.get("type") in {"tool_call", "reply"}:
-                    return parsed
-            except json.JSONDecodeError:
-                pass
-        # Graceful fallback wrap as plain reply.
-        return {"type": "reply", "text": cleaned[:1000] or "I did not generate a valid response."}
-
     async def complete(self, messages: list[dict[str, str]]) -> LLMResponse:
         url = f"{self.config.model.base_url}/v1/chat/completions"
         payload: dict[str, Any] = {
@@ -85,7 +63,7 @@ class LlamaServerClient:
             "temperature": self.config.model.temperature,
             "max_tokens": self.config.model.max_tokens,
             "stop": list(self.config.model.stop_tokens),
-            "stream": False,
+            "stream": True,
             "cache_prompt": True,
         }
 
@@ -99,23 +77,80 @@ class LlamaServerClient:
             payload["grammar"] = self._gbnf
 
         t0 = time.perf_counter()
+        chunks: list[str] = []
+        chars = 0
+        received = 0
+        timings: dict[str, Any] = {}
+        last_progress = 0.0
+        finished = False
+        done = False
         try:
-            async with httpx.AsyncClient(timeout=90.0, trust_env=False) as client:
-                resp = await client.post(url, json=payload)
-                resp.raise_for_status()
-                data = resp.json()
-        except httpx.HTTPError as exc:
-            raise LLMUnavailableError(f"llama-server unavailable at {url}: {exc}") from exc
+            # Bound total generation time as well as the HTTP read timeout.
+            async with asyncio.timeout(90):
+                async with httpx.AsyncClient(timeout=90.0, trust_env=False) as client:
+                    async with client.stream("POST", url, json=payload) as resp:
+                        resp.raise_for_status()
+                        if "text/event-stream" not in resp.headers.get("content-type", "").lower():
+                            raise LLMUnavailableError("Vision Core returned a non-streaming response.")
+                        async for line in resp.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                done = True
+                                break
+                            event = json.loads(data)
+                            if not isinstance(event, dict) or event.get("error"):
+                                raise LLMUnavailableError("Vision Core returned a generation error.")
+                            timings = event.get("timings") or timings
+                            for choice in event.get("choices", []):
+                                if choice.get("index", 0) != 0:
+                                    continue
+                                reason = choice.get("finish_reason")
+                                if reason is not None:
+                                    if reason != "stop":
+                                        raise LLMUnavailableError("Vision Core generation did not complete normally.")
+                                    finished = True
+                                # Never forward raw tokens, tool arguments, or reasoning.
+                                delta = (choice.get("delta") or {}).get("content") or ""
+                                if delta:
+                                    if not isinstance(delta, str):
+                                        raise LLMUnavailableError("Vision Core returned an invalid content delta.")
+                                    chars += len(delta)
+                                    if chars > 32768:
+                                        raise LLMUnavailableError("Vision Core exceeded its response limit.")
+                                    chunks.append(delta)
+                                    received += 1
+                            now = time.perf_counter()
+                            if received and self.on_progress is not None and now - last_progress >= 0.25:
+                                last_progress = now
+                                await self.on_progress({"type": "inference_progress",
+                                                        "elapsed_ms": round((now - t0) * 1000),
+                                                        "chunks_received": received})
+        except (httpx.HTTPError, TimeoutError, ValueError, TypeError, AttributeError) as exc:
+            raise LLMUnavailableError(f"Vision Core generation failed: {type(exc).__name__}") from exc
+        if not (finished and done):
+            raise LLMUnavailableError("Vision Core stream ended before generation completed.")
 
         elapsed = max(0.001, time.perf_counter() - t0)
-        choice = data.get("choices", [{}])[0]
-        raw_text = (choice.get("message") or {}).get("content", "") or ""
-        timings = data.get("timings") or {}
-        tps = float(timings.get("predicted_per_second") or 0.0)
-        # Never label end-to-end throughput as decode speed. Missing server
-        # timings mean generation rate is unknown (0 is used as the API sentinel).
-
-        envelope = self._extract_json(raw_text)
+        raw_text = "".join(chunks)
+        # A truncated, malformed, or reasoning-only response must not become a
+        # tool call or a visible reply through the legacy plain-text fallback.
+        try:
+            envelope = json.loads(raw_text)
+            if not isinstance(envelope, dict) or envelope.get("type") not in {"tool_call", "reply"}:
+                raise ValueError
+            if envelope["type"] == "reply":
+                if set(envelope) != {"type", "text"} or not isinstance(envelope["text"], str):
+                    raise ValueError
+            elif not isinstance(envelope.get("name"), str) or not isinstance(envelope.get("arguments"), dict):
+                raise ValueError
+            tps = float(timings.get("predicted_per_second") or 0.0)
+            if not math.isfinite(tps) or tps < 0:
+                tps = 0.0
+        except (TypeError, AttributeError, ValueError) as exc:
+            raise LLMUnavailableError("Vision Core returned an invalid response envelope.") from exc
+        # Only the server's decoder timing is labeled as generation rate.
         return LLMResponse(
             envelope=envelope,
             raw_text=raw_text,

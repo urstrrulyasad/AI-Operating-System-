@@ -5,6 +5,7 @@ import type {
   ChatEntry,
   HudTheme,
   IntegrityReport,
+  InferenceProgress,
   PendingApproval,
   ReminderItem,
   SystemStats,
@@ -14,6 +15,14 @@ import type {
 
 export function useVisionWS() {
   const wsRef = useRef<WebSocket | null>(null);
+  // Only a socket that sent its initial daemon snapshot owns the controls.
+  const session = useRef<WebSocket | null>(null);
+  const pendingPoll = useRef<AbortController | null>(null);
+  const voiceRevision = useRef(0);
+  const integrityRevision = useRef(0);
+  const inferenceAllowed = useRef(false);
+  const cancelled = useRef(false);
+  const [inferenceProgress, setInferenceProgress] = useState<InferenceProgress | null>(null);
   const [connected, setConnected] = useState(false);
   const [agentState, setAgentState] = useState<AgentState>('idle');
   const [activeTool, setActiveTool] = useState<string | null>(null);
@@ -46,27 +55,40 @@ export function useVisionWS() {
   const [taskOutcome, setTaskOutcome] = useState('idle');
 
   const refreshSidePanels = useCallback(async () => {
+    const ws = session.current;
+    if (!ws) return;
+    pendingPoll.current?.abort();
+    const poll = new AbortController();
+    pendingPoll.current = poll;
+    const {signal} = poll;
+    const current = () => !signal.aborted && session.current === ws;
+    const voiceAtStart = voiceRevision.current;
+    const integrityAtStart = integrityRevision.current;
     try {
       const [statusRes, remRes, audRes] = await Promise.all([
-        fetch('/api/status'),
-        fetch('/api/reminders?status=pending'),
-        fetch('/api/audit?limit=15'),
+        fetch('/api/status', {signal}),
+        fetch('/api/reminders?status=pending', {signal}),
+        fetch('/api/audit?limit=15', {signal}),
       ]);
       if (statusRes.ok) {
         const s = await statusRes.json();
+        if (!current()) return;
         setModelId('Vision Core Engine');
         setLlmOnline(Boolean(s.model.online));
-        setIntegrity(s.integrity);
-        setVoice(s.voice);
+        // A poll started before an acknowledgement cannot undo a mute or integrity alert.
+        if (integrityAtStart === integrityRevision.current) setIntegrity(s.integrity);
+        if (voiceAtStart === voiceRevision.current) setVoice(s.voice);
         setStats(s.stats);
         setAuditValid(Boolean(s.audit_chain_valid));
       }
       if (remRes.ok) {
         const r = await remRes.json();
+        if (!current()) return;
         setReminders(r.reminders || []);
       }
       if (audRes.ok) {
         const a = await audRes.json();
+        if (!current()) return;
         setAudit(a.entries || []);
         setAuditValid(Boolean(a.chain_valid));
       }
@@ -78,6 +100,7 @@ export function useVisionWS() {
   useEffect(() => {
     let closed = false;
     let timer: number | undefined;
+    let handshake: number | undefined;
 
     const connect = () => {
       if (closed) return;
@@ -85,16 +108,24 @@ export function useVisionWS() {
       const ws = new WebSocket(`${proto}://${window.location.host}/ws`);
       wsRef.current = ws;
 
-      ws.onopen = () => {
-        setConnected(true);
-        refreshSidePanels();
-      };
+      const current = () => !closed && wsRef.current === ws;
+      handshake = window.setTimeout(() => {
+        if (current() && session.current !== ws) ws.close();
+      }, 8000);
 
       ws.onmessage = (ev) => {
+        if (!current() || ws.readyState !== WebSocket.OPEN) return;
         try {
           const msg = JSON.parse(ev.data);
+          if (session.current !== ws && msg.type !== 'hello') return;
           switch (msg.type) {
             case 'hello':
+              if (session.current === ws || typeof msg.voice?.muted !== 'boolean'
+                || typeof msg.integrity?.verified !== 'boolean' || typeof msg.integrity.enforced !== 'boolean') return;
+              window.clearTimeout(handshake);
+              session.current = ws;
+              setConnected(true);
+              void refreshSidePanels();
               setModelId('Vision Core Engine');
               setIntegrity(msg.integrity);
               setVoice(msg.voice);
@@ -104,6 +135,7 @@ export function useVisionWS() {
               if (msg.task_progress && typeof msg.task_progress === 'object') {
                 const p = msg.task_progress;
                 setAgentState(p.state || 'idle');
+                inferenceAllowed.current = ['thinking', 'executing'].includes(p.state);
                 setActiveTool(p.tool || null);
                 setTaskOutcome(p.outcome || 'idle');
                 setLiveSteps(Array.isArray(p.steps) ? p.steps : []);
@@ -118,6 +150,8 @@ export function useVisionWS() {
               }
               break;
             case 'state':
+              inferenceAllowed.current = !cancelled.current && ['thinking', 'executing'].includes(msg.state);
+              setInferenceProgress(null);
               setAgentState(msg.state as AgentState);
               setActiveTool(msg.tool || null);
               break;
@@ -125,6 +159,7 @@ export function useVisionWS() {
               setStats(msg.stats);
               break;
             case 'voice_state':
+              voiceRevision.current++;
               setVoice((prev) => ({
                 ...prev,
                 state: msg.state ?? prev.state,
@@ -134,6 +169,9 @@ export function useVisionWS() {
               }));
               break;
             case 'user_message':
+              cancelled.current = false;
+              inferenceAllowed.current = false;
+              setInferenceProgress(null);
               setLiveSteps([]);
               setTaskOutcome('running');
               setMessages((prev) => [...prev.slice(-99),
@@ -149,7 +187,20 @@ export function useVisionWS() {
             case 'tool_event':
               setLiveSteps((prev) => [...prev.slice(-23), msg.event as ToolStep]);
               break;
+            case 'inference_progress': {
+              if (!inferenceAllowed.current || cancelled.current
+                || typeof msg.elapsed_ms !== 'number' || !Number.isFinite(msg.elapsed_ms) || msg.elapsed_ms < 0
+                || !Number.isSafeInteger(msg.chunks_received) || msg.chunks_received < 0) break;
+              // Only refresh when displayed seconds or phase change.
+              const elapsedSeconds = Math.floor(msg.elapsed_ms / 1000);
+              const receiving = msg.chunks_received > 0;
+              setInferenceProgress(prev => prev?.elapsedSeconds === elapsedSeconds && prev.receiving === receiving
+                ? prev : {elapsedSeconds, receiving});
+              break;
+            }
             case 'reply':
+              inferenceAllowed.current = false;
+              setInferenceProgress(null);
               setTaskOutcome(String(msg.task_status || 'answered'));
               if (Number(msg.tokens_per_sec) > 0) setTokensPerSec(Number(msg.tokens_per_sec));
               setMessages((prev) => [...prev.slice(-99),
@@ -183,6 +234,7 @@ export function useVisionWS() {
               refreshSidePanels();
               break;
             case 'integrity_alert':
+              integrityRevision.current++;
               setIntegrity(msg.report);
               setMessages((prev) => [...prev.slice(-99),
                 {
@@ -194,6 +246,8 @@ export function useVisionWS() {
               ]);
               break;
             case 'error':
+              inferenceAllowed.current = false;
+              setInferenceProgress(null);
               setMessages((prev) => [...prev.slice(-99),
                 { id: `err-${Date.now()}`, role: 'system', text: msg.message, ts: Date.now() },
               ]);
@@ -205,11 +259,21 @@ export function useVisionWS() {
       };
 
       ws.onclose = () => {
-        setConnected(false);
+        if (!current()) return;
+        window.clearTimeout(handshake);
+        pendingPoll.current?.abort();
+        session.current = null;
         wsRef.current = null;
-        if (!closed) {
-          timer = window.setTimeout(connect, 2000);
-        }
+        inferenceAllowed.current = false;
+        cancelled.current = false;
+        setInferenceProgress(null);
+        setConnected(false);
+        setIntegrity(null);
+        setLlmOnline(false);
+        setStats(null);
+        // The daemon cancels approvals for the disconnected session.
+        setApprovals([]);
+        timer = window.setTimeout(connect, 2000);
       };
     };
 
@@ -217,7 +281,10 @@ export function useVisionWS() {
     const poll = window.setInterval(refreshSidePanels, 15000);
     return () => {
       closed = true;
-      if (timer) window.clearTimeout(timer);
+      window.clearTimeout(timer);
+      window.clearTimeout(handshake);
+      pendingPoll.current?.abort();
+      session.current = null;
       window.clearInterval(poll);
       wsRef.current?.close();
     };
@@ -225,47 +292,41 @@ export function useVisionWS() {
 
   const sendPrompt = useCallback((text: string, source: 'text' | 'voice' = 'text') => {
     const trimmed = text.trim();
-    if (!trimmed) return;
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'ask', text: trimmed, source }));
-    } else {
-      fetch('/api/ask', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: trimmed, source }),
-      });
-    }
+    const ws = session.current;
+    if (!trimmed || ws?.readyState !== WebSocket.OPEN) return false;
+    inferenceAllowed.current = false;
+    setInferenceProgress(null);
+    ws.send(JSON.stringify({ type: 'ask', text: trimmed, source }));
+    return true;
   }, []);
 
   const resolveApproval = useCallback((approvalId: string, approved: boolean) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'approval', approval_id: approvalId, approved }));
-    } else {
-      fetch(`/api/approvals/${approvalId}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ approved }),
-      });
-    }
+    const ws = session.current;
+    if (ws?.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'approval', approval_id: approvalId, approved }));
     setApprovals((prev) => prev.filter((a) => a.approval_id !== approvalId));
   }, []);
 
   const cancelTask = useCallback(() => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'cancel' }));
+    cancelled.current = true;
+    inferenceAllowed.current = false;
+    setInferenceProgress(null);
+    if (session.current?.readyState === WebSocket.OPEN) {
+      session.current.send(JSON.stringify({ type: 'cancel' }));
     } else {
       fetch('/api/cancel', { method: 'POST' });
     }
   }, []);
 
   const toggleMute = useCallback(() => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'voice_mute', muted: !voice.muted }));
+    if (session.current?.readyState === WebSocket.OPEN) {
+      session.current.send(JSON.stringify({ type: 'voice_mute', muted: !voice.muted }));
     }
   }, [voice.muted]);
 
   return {
     connected,
+    inferenceProgress,
     agentState,
     activeTool,
     modelId,
