@@ -46,6 +46,8 @@ export const App: React.FC = () => {
         modeError={modeError}
         taskOutcome={vision.taskOutcome}
         receiptWarning={vision.receiptWarning}
+        taskError={vision.taskError}
+        onDismissTaskError={vision.dismissTaskError}
         onDismissReceiptWarning={vision.dismissReceiptWarning}
         inferenceProgress={vision.inferenceProgress}
         inferenceTiming={vision.inferenceTiming}

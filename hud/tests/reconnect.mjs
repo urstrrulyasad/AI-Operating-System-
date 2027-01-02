@@ -240,6 +240,9 @@ try {
   await status.getByText('Check the active application for the result, or enter another command.').waitFor();
   assert(await command.isEnabled());
   assert.equal(await task.count(),0);
+  await receive({type:'error',message:'Rate limit exceeded.'});
+  const rateError = page.getByRole('alert').getByText('Rate limit exceeded.',{exact:true});
+  await rateError.waitFor();
   await page.evaluate(() => window.links.at(-1).close());
   await page.waitForFunction(() => window.links.length === 4);
   await page.evaluate(() => {
@@ -252,6 +255,7 @@ try {
   assert(await command.isEnabled());
 
   await notice.waitFor({state:'hidden'});
+  await rateError.waitFor({state:'hidden'});
 
   // Real pending work (e.g. an installer opened) retains its distinct status.
   await receive({type:'user_message',text:'Install VLC',source:'text'});
@@ -267,6 +271,27 @@ try {
   await receive({type:'state',state:'idle'});
   await page.locator('.mission').getByText('COMPLETED',{exact:true}).waitFor();
   assert(await command.isEnabled());
+  await command.fill('Another local request');
+  await command.press('Enter');
+  assert.deepEqual(await page.evaluate(() => window.sent.at(-1)),
+    {type:'ask',text:'Another local request',source:'text'});
+  const sendsBeforeReject = await page.evaluate(() => window.sent.length);
+  await receive({type:'error',message:'Vision is busy. Stop current task or try again shortly.'});
+  const taskError = page.getByRole('alert').getByText('Vision is busy. Stop current task or try again shortly.',{exact:true});
+  await taskError.waitFor();
+  assert(await command.isEnabled(),'rejection must allow a new manual request');
+  assert.equal(await page.evaluate(() => window.sent.length),sendsBeforeReject,'no automatic resubmit');
+  await page.getByRole('button',{name:'Dismiss error'}).click();
+  await taskError.waitFor({state:'hidden'});
+  await receive({type:'error',message:'internal synthetic exception payload'});
+  const fallback = page.getByRole('alert').getByText('Vision reported an error. Check task activity before retrying.',{exact:true});
+  await fallback.waitFor();
+  assert.equal(await page.getByText('internal synthetic exception payload',{exact:true}).count(),0);
+  await receive({type:'user_message',text:'Accepted local request',source:'voice'});
+  await fallback.waitFor({state:'hidden'});
+  await receive({type:'reply',text:'Accepted result.',task_status:'answered'});
+  await receive({type:'state',state:'idle'});
+
   await page.evaluate(() => window.links.at(-1).close());
   await timing.waitFor({state:'hidden'});
   assert.deepEqual(errors,[]);

@@ -15,6 +15,19 @@ import type {
   VoiceStatus,
 } from '../types';
 
+// Error events are daemon status notifications, never an invitation to
+// display arbitrary internal exception or model text.
+const visibleDaemonErrors = new Set([
+  'Voice microphone is muted.',
+  'Vision is busy. Stop current task or try again shortly.',
+  'Rate limit exceeded.',
+  'Could not persist microphone privacy setting.',
+  'Vision Core engine is currently offline.',
+]);
+const safeDaemonError = (message: unknown): string =>
+  typeof message === 'string' && visibleDaemonErrors.has(message) ? message
+    : 'Vision reported an error. Check task activity before retrying.';
+
 export function useVisionWS() {
   const wsRef = useRef<WebSocket | null>(null);
   // Only a socket that sent its initial daemon snapshot owns the controls.
@@ -27,6 +40,7 @@ export function useVisionWS() {
   const cancelled = useRef(false);
   const noticeSession = useRef<string | null>(null);
   const [receiptWarning, setReceiptWarning] = useState(false);
+  const [taskError, setTaskError] = useState<string | null>(null);
   const [inferenceProgress, setInferenceProgress] = useState<InferenceProgress | null>(null);
   const [inferenceTiming, setInferenceTiming] = useState<InferenceTiming | null>(null);
   const [connected, setConnected] = useState(false);
@@ -135,7 +149,10 @@ export function useVisionWS() {
               // Only retain a notice across a verified handshake for the same
               // session. Unknown/missing identity never carries it forward.
               const owner = typeof msg.session_id === 'string' && msg.session_id ? msg.session_id : null;
-              if (!owner || noticeSession.current !== owner) setReceiptWarning(false);
+              if (!owner || noticeSession.current !== owner) {
+                setReceiptWarning(false);
+                setTaskError(null);
+              }
               noticeSession.current = owner;
               session.current = ws;
               setConnected(true);
@@ -189,6 +206,7 @@ export function useVisionWS() {
               }));
               break;
             case 'user_message':
+              setTaskError(null);
               cancelled.current = false;
               inferenceAllowed.current = false;
               setInferenceProgress(null);
@@ -275,15 +293,18 @@ export function useVisionWS() {
                 },
               ]);
               break;
-            case 'error':
+            case 'error': {
+              const message = safeDaemonError(msg.message);
+              setTaskError(message);
               inferenceAllowed.current = false;
               setInferenceProgress(null);
               setInferenceTiming(null);
               setTokensPerSec(0);
               setMessages((prev) => [...prev.slice(-99),
-                { id: `err-${Date.now()}`, role: 'system', text: msg.message, ts: Date.now() },
+                { id: `err-${Date.now()}`, role: 'system', text: message, ts: Date.now() },
               ]);
               break;
+            }
           }
         } catch {
           // Ignore malformed event.
@@ -385,6 +406,8 @@ export function useVisionWS() {
     liveSteps,
     taskOutcome,
     receiptWarning,
+    taskError,
+    dismissTaskError: () => setTaskError(null),
     dismissReceiptWarning: () => setReceiptWarning(false),
     approvals,
     reminders,
