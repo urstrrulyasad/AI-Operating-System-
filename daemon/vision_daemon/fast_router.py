@@ -10,6 +10,7 @@ of known, independently validated desktop actions can also use the fast path.
 from __future__ import annotations
 
 import re
+import math
 from typing import Any
 
 # Natural-language sequencing is distinct from shell/unsafe chaining.
@@ -68,6 +69,16 @@ def route_os_intent(user_text: str) -> dict[str, Any] | None:
             if pat.fullmatch(target) or pat.fullmatch(target_clean):
                 return _call("app_launch", {"app": app_id}, f"Launch allowlisted app '{app_id}'")
 
+    # 1b. Read the computer's local clock, not a model's training-time guess.
+    # Whole-phrase matching intentionally excludes timezone conversions,
+    # scheduling, changing the clock, and conversational questions.
+    if re.fullmatch(r"(?:what\s+time\s+is\s+it|what(?:'s|\s+is)\s+(?:the\s+(?:current\s+|local\s+)?|current\s+|local\s+)time|"
+                    r"(?:tell|show)\s+me\s+(?:the\s+)?(?:current\s+|local\s+)?time|(?:current\s+|local\s+)?time)", low):
+        return _call("system_stats", {"query": "time"}, "Read computer local time")
+    if re.fullmatch(r"(?:what\s+day\s+is\s+(?:it|today)|what(?:'s|\s+is)\s+(?:the\s+(?:current\s+)?|today's\s+|current\s+)date(?:\s+today)?|"
+                    r"(?:tell|show)\s+me\s+(?:the\s+|today's\s+)?date|(?:today's\s+|current\s+)?date)", low):
+        return _call("system_stats", {"query": "date"}, "Read computer local date")
+
     # 2. System stats / battery / RAM / CPU / slow-laptop diagnostics
     if re.match(
         r"^(?:(?:check|show|get|what(?:'s|\s+is)|how\s+much)\s+(?:my\s+|the\s+)?)?"
@@ -88,6 +99,16 @@ def route_os_intent(user_text: str) -> dict[str, Any] | None:
         low,
     ):
         return _call("network_status", {}, "Check network connectivity status")
+
+    # Read-only queries use the same validated tool as explicit controls.
+    if re.fullmatch(r"(?:(?:what(?:'s|\s+is)\s+(?:my\s+|the\s+|current\s+)(?:current\s+)?|"
+                    r"(?:check|show(?:\s+me)?|tell\s+me)\s+(?:my\s+|the\s+)?(?:current\s+)?|current\s+)"
+                    r"(?:audio\s+volume|volume|sound\s+level)(?:\s+(?:level|percentage))?|volume\s+(?:level|percentage))", low):
+        return _call("system_volume", {"action": "get"}, "Read output volume")
+    if re.fullmatch(r"(?:(?:what(?:'s|\s+is)\s+(?:my\s+|the\s+|current\s+)(?:current\s+)?|"
+                    r"(?:check|show(?:\s+me)?|tell\s+me)\s+(?:my\s+|the\s+)?(?:current\s+)?|current\s+)"
+                    r"(?:screen\s+)?brightness(?:\s+(?:level|percentage))?|brightness\s+(?:level|percentage))", low):
+        return _call("system_brightness", {}, "Read screen brightness")
 
     # 4. Volume control
     if re.fullmatch(r"(?:mute(?:\s+(?:audio|sound|volume|speakers?))?|silence\s+(?:audio|sound))", low):
@@ -243,6 +264,12 @@ def summarize_fast_result(tool_name: str, args: dict[str, Any], result: dict[str
     if tool_name == "app_launch":
         return f"Opened {args.get('app', 'application')}."
     if tool_name == "system_stats":
+        if args.get("query") == "time":
+            return (f"The computer's local time is {result['local_time']} ({result['utc_offset']})."
+                    if result.get("local_time") and result.get("utc_offset") else "Local time is unavailable.")
+        if args.get("query") == "date":
+            return (f"The computer's local date is {result['local_date']}."
+                    if result.get("local_date") else "Local date is unavailable.")
         cpu = result.get("cpu_percent")
         ram = result.get("ram_percent")
         bat = result.get("battery")
@@ -260,10 +287,20 @@ def summarize_fast_result(tool_name: str, args: dict[str, Any], result: dict[str
         return (", ".join(parts) + ".") if parts else "System stats checked."
     if tool_name == "system_volume":
         act = args.get("action")
+        if act == "get":
+            percent = result.get("volume_percent")
+            if type(percent) not in (int, float) or not (0 <= percent <= 100_000) or not math.isfinite(percent):
+                return "Current output volume is unavailable."
+            muted = " (muted)" if result.get("muted") is True else ""
+            return f"Output volume is {percent:g}%{muted}."
         if act == "set":
             return f"Volume set to {args.get('level')}%."
         return f"Volume {act} done."
     if tool_name == "system_brightness":
+        if "level" not in args:
+            percent = result.get("brightness_percent")
+            return (f"Screen brightness is {percent:g}%." if type(percent) in (int, float)
+                    and 0 <= percent <= 100 and math.isfinite(percent) else "Screen brightness is unavailable.")
         return f"Brightness set to {args.get('level')}%."
     if tool_name == "network_status":
         if result.get("status") == "restricted":

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import platform
 import shutil
 import subprocess
 import time
+from datetime import datetime
 from typing import Any
 
 import psutil
@@ -68,7 +70,21 @@ def collect_system_stats() -> dict[str, Any]:
 
 
 def _system_stats(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    return collect_system_stats()
+    query = args.get("query")
+    if query is None:
+        return collect_system_stats()
+    if not isinstance(query, str) or query not in {"time", "date"}:
+        return {"ok": False, "error": "Unsupported system query."}
+    # No shell, network time lookup or model call. Return the configured
+    # computer clock with its actual local UTC offset, not guessed timezone.
+    now = datetime.now().astimezone()
+    if query == "date":
+        return {"ok": True, "local_date": now.strftime("%A, %d %B %Y")}
+    offset = now.strftime("%z")
+    if not re.fullmatch(r"[+-]\d{4}", offset):
+        return {"ok": False, "error": "Computer local time zone is unavailable."}
+    return {"ok": True, "local_time": now.strftime("%H:%M"),
+            "utc_offset": f"UTC{offset[:3]}:{offset[3:]}"}
 
 
 def _system_volume(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -86,7 +102,13 @@ def _system_volume(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
     if action == "get":
         code, out, err = _wp(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
-        return {"ok": code == 0, "output": out, "error": err or None}
+        if code != 0:
+            return {"ok": False, "error": err or "Output volume is unavailable."}
+        match = re.fullmatch(r"Volume:\s*(\d{1,3}(?:\.\d{1,6})?)(?:\s*\[(MUTED)\])?", out, re.I)
+        if not match:
+            return {"ok": False, "error": "Output volume is unavailable."}
+        return {"ok": True, "output": out, "volume_percent": round(float(match.group(1)) * 100, 1),
+                "muted": match.group(2) is not None}
     if action == "mute":
         code, out, err = _wp(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"])
         return {"ok": code == 0, "muted": True, "error": err or None}
@@ -111,8 +133,20 @@ def _system_brightness(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     if os.name == "nt" or shutil.which("brightnessctl") is None:
         return {"ok": False, "error": "brightnessctl is not available on this host."}
     if level is None:
-        code, out, err = _run_quiet(["brightnessctl", "get"])
-        return {"ok": code == 0, "raw": out, "error": err or None}
+        # Machine-readable backlight output gives the measured percentage,
+        # unlike "get", which returns hardware units (e.g. 320 of 500).
+        code, out, err = _run_quiet(["brightnessctl", "--class=backlight", "--machine-readable", "info"])
+        if code != 0:
+            return {"ok": False, "error": err or "Screen brightness is unavailable."}
+        fields = out.split(",")
+        if (len(fields) != 5 or fields[1] != "backlight"
+                or not re.fullmatch(r"[0-9]{1,10}", fields[2])
+                or not re.fullmatch(r"[0-9]{1,3}%", fields[3])
+                or not re.fullmatch(r"[0-9]{1,10}", fields[4])
+                or int(fields[4]) <= 0 or int(fields[2]) > int(fields[4])
+                or not 0 <= int(fields[3][:-1]) <= 100):
+            return {"ok": False, "error": "Screen brightness is unavailable."}
+        return {"ok": True, "raw": fields[2], "brightness_percent": int(fields[3][:-1])}
     pct = max(5, min(100, int(level)))
     code, out, err = _run_quiet(["brightnessctl", "set", f"{pct}%"])
     return {"ok": code == 0, "brightness_percent": pct, "output": out, "error": err or None}
@@ -189,8 +223,8 @@ def _audit_recent(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 def register(reg: ToolRegistry) -> None:
     reg.register(
         "system_stats",
-        "Read live CPU, RAM, disk, uptime, battery, temperature, and network telemetry.",
-        {"type": "object", "properties": {}},
+        "Read live CPU, RAM, disk, uptime, battery, temperature, and network telemetry; query time or date for the computer clock.",
+        {"type": "object", "properties": {"query": {"type": "string", "enum": ["time", "date"]}}},
         _system_stats,
     )
     reg.register(
