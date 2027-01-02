@@ -32,7 +32,7 @@ from .learning import LearningEngine
 from .llm_client import LLMUnavailableError, LlamaServerClient
 from .loop_guard import LoopGuard, LoopGuardConfig
 from .memory import VisionMemory, redact_secrets
-from .safety import RiskTier, SafetyDecision, SafetyGate
+from .safety import PendingApproval, RiskTier, SafetyDecision, SafetyGate
 from .specialist_agents import SpecialistAgent, SpecialistAgentRegistry
 from .tools import ToolContext, ToolRegistry
 from .tools.system import collect_system_stats
@@ -129,6 +129,20 @@ class VisionAgent:
                 yield True
             finally:
                 self._active_session_id = None
+
+    async def _present_approval(self, pending: PendingApproval, emit: EventEmitter) -> str:
+        await emit({"type": "state", "state": "awaiting_approval"})
+        # Delivery above is asynchronous. Stop, replacement, a disconnected
+        # HUD, or an explicit decision may have resolved this approval while
+        # the state was being delivered. Don't present an already stale prompt.
+        if (pending.status == "pending" and not self._cancel_event.is_set()
+                and time.time() < pending.expires_at):
+            await emit({"type": "approval_request", "approval": pending.to_dict()})
+        # Always consume/retire the pending record and notify clients that
+        # may already have seen it in a reconnect snapshot or local API.
+        status = await self.safety.wait_for_approval(pending)
+        await emit({"type": "approval_resolved", "approval_id": pending.approval_id, "status": status})
+        return status
 
     async def _inference_progress(self, event: dict[str, Any]) -> None:
         # Progress is scoped to the active task and is never a partial reply.
@@ -278,14 +292,17 @@ class VisionAgent:
             prompt_t0 = time.monotonic()
 
             # Check explicit natural-language learning feedback/corrections first.
-            if self.learning is not None:
+            # The initial HUD events above are awaited. Stop/Replace may have
+            # arrived during their delivery; do not mutate local preferences
+            # or guards for a turn cancelled before execution.
+            if self.learning is not None and not self._cancel_event.is_set():
                 fb = self.learning.handle_feedback(cleaned)
                 if fb is not None:
                     final_reply = str(fb["reply"])
                     self.memory.add_message(session_id, "assistant", final_reply)
-                    await emit({"type": "reply", "session_id": session_id, "text": final_reply, "tokens_per_sec": 0.0, "steps": []})
+                    await emit({"type": "reply", "session_id": session_id, "text": final_reply, "tokens_per_sec": 0.0, "steps": [], "task_status": "answered"})
                     await emit({"type": "state", "state": "idle"})
-                    return {"ok": True, "reply": final_reply, "tokens_per_sec": 0.0, "steps": []}
+                    return {"ok": True, "reply": final_reply, "tokens_per_sec": 0.0, "steps": [], "task_status": "answered"}
 
             fast_plan = route_os_sequence(cleaned, max_steps)
             fast_summaries: list[str] = []
@@ -336,10 +353,7 @@ class VisionAgent:
                         if self._cancel_event.is_set():
                             break
                         pending = self.safety.create_approval("package_install", plan_args, decision, session_id=session_id)
-                        await emit({"type": "state", "state": "awaiting_approval"})
-                        await emit({"type": "approval_request", "approval": pending.to_dict()})
-                        status = await self.safety.wait_for_approval(pending)
-                        await emit({"type": "approval_resolved", "approval_id": pending.approval_id, "status": status})
+                        status = await self._present_approval(pending, emit)
                         if self._cancel_event.is_set() or status != "approved" or not self.safety.consume_for_execution(pending, "package_install", pending.arguments):
                             task_failed = True
                             final_reply = "Installation cancelled — approval timed out." if status == "timeout" else "Installation cancelled as requested."
@@ -395,6 +409,7 @@ class VisionAgent:
                             guard = self.learning.get_user_guard("app_launch") if self.learning else None
                             discovery_args = {"desktop_id": found_app.desktop_id}
                             decision = self.safety.classify("app_launch", discovery_args)
+                            launch_attempted = False
                             if guard == "blocked_by_user" or decision.tier == RiskTier.BLOCKED:
                                 launch_res = {"ok": False, "error": "Application launch blocked by policy."}
                             elif guard == "always_confirm" or decision.tier == RiskTier.CONFIRM:
@@ -402,23 +417,35 @@ class VisionAgent:
                                 if self._cancel_event.is_set():
                                     break
                                 pending = self.safety.create_approval("app_launch", discovery_args, decision, session_id=session_id)
-                                await emit({"type": "state", "state": "awaiting_approval"})
-                                await emit({"type": "approval_request", "approval": pending.to_dict()})
-                                status = await self.safety.wait_for_approval(pending)
-                                await emit({"type": "approval_resolved", "approval_id": pending.approval_id, "status": status})
+                                status = await self._present_approval(pending, emit)
                                 if self._cancel_event.is_set() or status != "approved" or not self.safety.consume_for_execution(pending, "app_launch", discovery_args):
                                     launch_res = {"ok": False, "error": "Application launch was not approved."}
+                                elif self._cancel_event.is_set():
+                                    launch_res = {"ok": False, "error": "Task stopped."}
                                 else:
-                                    launch_res = ({"ok": False, "error": "Task stopped."} if self._cancel_event.is_set() else await self._launch_discovered(found_app))
+                                    launch_attempted = True
+                                    launch_res = await self._launch_discovered(found_app)
+                            elif self._cancel_event.is_set():
+                                launch_res = {"ok": False, "error": "Task stopped."}
                             else:
-                                launch_res = ({"ok": False, "error": "Task stopped."} if self._cancel_event.is_set() else await self._launch_discovered(found_app))
+                                launch_attempted = True
+                                launch_res = await self._launch_discovered(found_app)
                             task_failed = not bool(launch_res.get("ok"))
+                            reported_tier = RiskTier.BLOCKED if guard == "blocked_by_user" else decision.tier
+                            if launch_attempted:
+                                audit_decision = ("executed_discovered" if launch_res.get("ok") else
+                                                  "outcome_unknown" if launch_res.get("outcome_unknown") else
+                                                  "dispatch_failed_discovered")
+                            else:
+                                audit_decision = ("cancelled" if self._cancel_event.is_set() else
+                                                  "blocked" if reported_tier == RiskTier.BLOCKED else
+                                                  "not_executed_discovered")
                             step = {
                                 "step": 1,
                                 "tool": "app_launch",
                                 "arguments": {"desktop_id": found_app.desktop_id},
                                 "thought": f"Dynamic XDG discovery matched '{found_app.name}'",
-                                "tier": RiskTier.SAFE.value,
+                                "tier": reported_tier.value,
                                 "status": "ok" if launch_res.get("ok") else "error",
                                 "result": launch_res,
                             }
@@ -427,8 +454,8 @@ class VisionAgent:
                                 "tool_call",
                                 {"desktop_id": found_app.desktop_id, "source": found_app.source, "ok": bool(launch_res.get("ok"))},
                                 tool_name="app_launch",
-                                risk_tier=RiskTier.SAFE.value,
-                                decision="executed_discovered",
+                                risk_tier=reported_tier.value,
+                                decision=audit_decision,
                             )
                             if self.learning is not None:
                                 self.learning.record_interaction(
@@ -639,16 +666,7 @@ class VisionAgent:
                     break
                 if decision.tier == RiskTier.CONFIRM:
                     pending = self.safety.create_approval(tool_name, tool_args, decision, session_id=session_id)
-                    await emit({"type": "state", "state": "awaiting_approval"})
-                    await emit({"type": "approval_request", "approval": pending.to_dict()})
-                    status = await self.safety.wait_for_approval(pending)
-                    await emit(
-                        {
-                            "type": "approval_resolved",
-                            "approval_id": pending.approval_id,
-                            "status": status,
-                        }
-                    )
+                    status = await self._present_approval(pending, emit)
                     if status != "approved" or self._cancel_event.is_set():
                         step = {
                             "step": step_idx + 1,
