@@ -38,6 +38,7 @@ flowchart TD
 - **Offline-First AI (No Cloud, No GPU):** Baked-in **`Qwen2.5-1.5B-Instruct-Q4_K_M`** (`ctx=4096`, `q8_0` KV cache) served locally by static `llama-server b13668` (~20.9 tok/s CPU, ~1.84 GB `VmRSS` on 4 vCPUs).
 - **Sealed & Immutable at Runtime:** LLM weights, voice models, prompts, schemas, policy, and HUD assets live inside read-only SquashFS (`/usr/share/vision/`, `root:root`, `0444`). Zero runtime model-swapping or policy-editing controls.
 - **3-Tier Safety Gate:** `safe` (auto-run), `confirm` (session-bound approval bound to canonical argument hash, 60s expiry, replay-protected, **voice approval prohibited**), `blocked` (hard-denied).
+- **Interrupted desktop actions:** Stop prevents further steps, not actions already sent. If the desktop receipt is lost or invalid, Vision flags `outcome_unknown: true` even after Stop or replacement. It does not retry automatically. Check the desktop before repeating the action.
 - **28 Registered OS Tools:** System telemetry, audio/brightness, networking, power, files, apps/windows, risk-gated shell, reminders, SQLite memory, clipboard, notifications, integrity & audit inspection.
 - **Offline Voice ("Hey Vision"):** `whisper.cpp` (`ggml-tiny.en.bin`) STT + sentence-streaming `piper` TTS (`en_GB-alan-medium.onnx`) with `espeak-ng` fallback & barge-in.
 - **Cryptographic Signing Ready:** Ed25519 manifest signing (`vision-sign`) integrated fail-closed into `vision-verify`.
