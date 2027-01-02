@@ -3,6 +3,7 @@ import asyncio
 import json
 import time
 from dataclasses import replace
+from contextlib import suppress
 
 import pytest
 
@@ -39,10 +40,14 @@ class StreamServer:
             if self.hold:
                 assert await reader.read(1) == b""
                 self.disconnected.set()
+        except ConnectionError:
+            # Invalid streams may be rejected before all fixture frames are sent.
+            pass
         finally:
             writer.close()
-            await writer.wait_closed()
-            self.connections.remove(writer)
+            with suppress(ConnectionError):
+                await writer.wait_closed()
+            self.connections.discard(writer)
 
     async def __aenter__(self):
         self.server = await asyncio.start_server(self.respond, "127.0.0.1", 0)
@@ -55,7 +60,8 @@ class StreamServer:
         await self.server.wait_closed()
         for writer in list(self.connections):
             writer.close()
-            await writer.wait_closed()
+            with suppress(ConnectionError):
+                await writer.wait_closed()
 
 
 @pytest.mark.asyncio
@@ -114,3 +120,33 @@ async def test_incomplete_or_invalid_stream_cannot_be_a_reply_or_tool_call(frame
     async with StreamServer(frames) as client:
         with pytest.raises(LLMUnavailableError):
             await client.complete([])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frames", [
+    # A syntactically valid tool request assembled after a terminal stop.
+    [event('{"type":"tool_call","name":"file_write","arguments":', finish="stop"), event('{} }'), b"data: [DONE]\n\n"],
+    # Ambiguous member names are never silently resolved using last-key-wins.
+    [event('{"type":"reply","text":"one","text":"two"}', finish="stop"), b"data: [DONE]\n\n"],
+    [event('{"type":"tool_call","name":"file_write","arguments":{"a":NaN}}', finish="stop"), b"data: [DONE]\n\n"],
+    [event('{"type":"tool_call","name":"file_write","arguments":{"a":1e999}}', finish="stop"), b"data: [DONE]\n\n"],
+    [event([]), event('{"type":"reply","text":"OK"}', finish="stop"), b"data: [DONE]\n\n"],
+    [event(0), event('{"type":"reply","text":"OK"}', finish="stop"), b"data: [DONE]\n\n"],
+    [event('{"type":"tool_call","name":"file_write","arguments":{"x":' + '[' * 1200 + '0' + ']' * 1200 + '}}', finish="stop"), b"data: [DONE]\n\n"],
+])
+async def test_ambiguous_or_malformed_stream_fails_closed(frames):
+    async with StreamServer(frames) as client:
+        with pytest.raises(LLMUnavailableError):
+            await client.complete([])
+
+
+@pytest.mark.asyncio
+async def test_usage_only_event_after_stop_is_valid():
+    async with StreamServer([
+        event('{"type":"reply","text":"OK"}', finish="stop"),
+        b'data: {"choices":[],"timings":{"predicted_per_second":5}}\n\n',
+        b"data: [DONE]\n\n",
+    ]) as client:
+        result = await client.complete([])
+        assert result.envelope["text"] == "OK"
+        assert result.tokens_per_sec == 5

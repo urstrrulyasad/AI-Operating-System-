@@ -30,6 +30,38 @@ class LLMUnavailableError(RuntimeError):
     """Raised when llama-server is unreachable or not running."""
 
 
+def _strict_json(text: str) -> Any:
+    def object_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_constant(_value):
+        raise ValueError("Non-standard JSON constant")
+
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("Non-finite JSON number")
+        return number
+
+    parsed = json.loads(text, object_pairs_hook=object_pairs,
+                        parse_constant=reject_constant, parse_float=finite_float)
+    stack = [(parsed, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > 64:
+            raise ValueError("JSON nesting exceeds limit")
+        if isinstance(node, dict):
+            stack.extend((value, depth + 1) for value in node.values())
+        elif isinstance(node, list):
+            stack.extend((value, depth + 1) for value in node)
+    return parsed
+
+
 class LlamaServerClient:
     def __init__(self, config: VisionConfig) -> None:
         self.config = config
@@ -99,7 +131,7 @@ class LlamaServerClient:
                             if data == "[DONE]":
                                 done = True
                                 break
-                            event = json.loads(data)
+                            event = _strict_json(data)
                             if not isinstance(event, dict) or event.get("error"):
                                 raise LLMUnavailableError("Vision Core returned a generation error.")
                             timings = event.get("timings") or timings
@@ -107,15 +139,24 @@ class LlamaServerClient:
                                 if choice.get("index", 0) != 0:
                                     continue
                                 reason = choice.get("finish_reason")
+                                if finished:
+                                    raise LLMUnavailableError("Vision Core returned a choice after generation completed.")
                                 if reason is not None:
                                     if reason != "stop":
                                         raise LLMUnavailableError("Vision Core generation did not complete normally.")
                                     finished = True
                                 # Never forward raw tokens, tool arguments, or reasoning.
-                                delta = (choice.get("delta") or {}).get("content") or ""
+                                delta_obj = choice.get("delta")
+                                if delta_obj is None:
+                                    delta_obj = {}
+                                if not isinstance(delta_obj, dict):
+                                    raise LLMUnavailableError("Vision Core returned an invalid delta.")
+                                delta = delta_obj.get("content")
+                                if delta is None:
+                                    delta = ""
+                                if not isinstance(delta, str):
+                                    raise LLMUnavailableError("Vision Core returned an invalid content delta.")
                                 if delta:
-                                    if not isinstance(delta, str):
-                                        raise LLMUnavailableError("Vision Core returned an invalid content delta.")
                                     chars += len(delta)
                                     if chars > 32768:
                                         raise LLMUnavailableError("Vision Core exceeded its response limit.")
@@ -127,7 +168,7 @@ class LlamaServerClient:
                                 await self.on_progress({"type": "inference_progress",
                                                         "elapsed_ms": round((now - t0) * 1000),
                                                         "chunks_received": received})
-        except (httpx.HTTPError, TimeoutError, ValueError, TypeError, AttributeError) as exc:
+        except (httpx.HTTPError, TimeoutError, ValueError, TypeError, AttributeError, RecursionError) as exc:
             raise LLMUnavailableError(f"Vision Core generation failed: {type(exc).__name__}") from exc
         if not (finished and done):
             raise LLMUnavailableError("Vision Core stream ended before generation completed.")
@@ -137,7 +178,7 @@ class LlamaServerClient:
         # A truncated, malformed, or reasoning-only response must not become a
         # tool call or a visible reply through the legacy plain-text fallback.
         try:
-            envelope = json.loads(raw_text)
+            envelope = _strict_json(raw_text)
             if not isinstance(envelope, dict) or envelope.get("type") not in {"tool_call", "reply"}:
                 raise ValueError
             if envelope["type"] == "reply":
@@ -148,7 +189,7 @@ class LlamaServerClient:
             tps = float(timings.get("predicted_per_second") or 0.0)
             if not math.isfinite(tps) or tps < 0:
                 tps = 0.0
-        except (TypeError, AttributeError, ValueError) as exc:
+        except (TypeError, AttributeError, ValueError, RecursionError, OverflowError) as exc:
             raise LLMUnavailableError("Vision Core returned an invalid response envelope.") from exc
         # Only the server's decoder timing is labeled as generation rate.
         return LLMResponse(
