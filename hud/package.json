@@ -8,7 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
-    "test:reconnect": "npm run build && node tests/reconnect.mjs"
+    "test:reconnect": "npm run build && node tests/reconnect.mjs",
+    "test:daemon-integration": "npm run build && node tests/daemon-integration.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",
