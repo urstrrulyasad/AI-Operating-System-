@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import uuid
 from enum import Enum
 from pathlib import Path
 
@@ -206,13 +207,26 @@ def _voice_paused(daemon_url: str, client: httpx.Client | None = None) -> bool:
         return True
 
 
+def _playback_stopped(daemon_url: str, client: httpx.Client, playback_id: str) -> bool:
+    """A revoked ID, restarted daemon or unverifiable privacy state stops audio."""
+    try:
+        response = client.get(f"{daemon_url}/api/voice/control", timeout=0.25)
+        response.raise_for_status()
+        control = response.json()
+        return control.get("muted") is not False or control.get("playback_id") != playback_id
+    except Exception:
+        return True
+
+
 def _post_event(daemon_url: str, hud_state: str, transcript: str | None = None,
-                message: str | None = None, audio_available: bool | None = None) -> None:
+                message: str | None = None, audio_available: bool | None = None,
+                playback_id: str | None = None) -> None:
     try:
         with httpx.Client(timeout=2.0, trust_env=False) as client:
             client.post(
                 f"{daemon_url}/api/voice/event",
-                json={"state": hud_state, "transcript": transcript, "message": message, "audio_available": audio_available},
+                json={"state": hud_state, "transcript": transcript, "message": message,
+                      "audio_available": audio_available, "playback_id": playback_id},
             )
     except Exception:
         pass
@@ -312,7 +326,8 @@ def main() -> int:
         "rss_mb": 0.0,
     }
 
-    def set_state(st: VoiceState, *, transcript: str | None = None, message: str | None = None) -> None:
+    def set_state(st: VoiceState, *, transcript: str | None = None, message: str | None = None,
+                  playback_id: str | None = None) -> None:
         nonlocal last_hud_event, last_hud_event_time
         diag["state"] = st.value
         diag["readiness"] = _compute_readiness(
@@ -331,12 +346,13 @@ def main() -> int:
                      and bool(diag["daemon_ok"]) and not bool(diag["mic_muted"])
                      and st not in {VoiceState.AUDIO_UNAVAILABLE, VoiceState.INITIALIZING, VoiceState.RECOVERING,
                                     VoiceState.DISABLED, VoiceState.MICROPHONE_MUTED})
-        event_key = (hud_st, transcript, message, available)
+        event_key = (hud_st, transcript, message, available, playback_id)
         now = time.monotonic()
         # Keep local diagnostics fresh, but avoid an HTTP event and UI repaint
         # for every quiet wake scan. Periodic heartbeat handles daemon restarts.
         if event_key != last_hud_event or now - last_hud_event_time >= 15:
-            _post_event(daemon_url, hud_st, transcript=transcript, message=message, audio_available=available)
+            _post_event(daemon_url, hud_st, transcript=transcript, message=message, audio_available=available,
+                        playback_id=playback_id)
             last_hud_event, last_hud_event_time = event_key, now
 
     set_state(VoiceState.INITIALIZING, message="Initializing voice subsystem...")
@@ -347,14 +363,25 @@ def main() -> int:
             stream.close()
             stream = None
 
-    def speak(text: str) -> bool:
+    def speak(text: str, message: str | None = None) -> bool:
         nonlocal last_spoken_end
         # Do not record our own TTS into the wake buffer.
         close_stream()
+        playback_id = uuid.uuid4().hex
+        set_state(VoiceState.SPEAKING, message=message, playback_id=playback_id)
+        next_check = 0.0
         # Observe the flag without consuming it. The normal PTT path must
         # recheck permissions and device state before opening the microphone.
         def cancelled() -> bool:
-            return stop_requested or any(p.is_file() for p in _ptt_trigger_paths()) or paused()
+            nonlocal next_check
+            if stop_requested or any(p.is_file() for p in _ptt_trigger_paths()):
+                return True
+            now = time.monotonic()
+            if now >= next_check:
+                next_check = now + 0.1
+                if _playback_stopped(daemon_url, privacy_client, playback_id):
+                    return True
+            return paused()
 
         try:
             count = tts.speak_interruptibly(text, cancelled)
@@ -595,7 +622,6 @@ def main() -> int:
                         if (data.get("task_status") != "cancelled" and not paused(force=True)
                                 and prefs.get("always_speak", True) and tts.available()):
                             close_stream()
-                            set_state(VoiceState.SPEAKING)
                             if not speak(reply):
                                 continue
                         set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
@@ -748,8 +774,7 @@ def main() -> int:
                                 ) == mic_target):
                             # No immediate command: acknowledge the wake word, then listen.
                             if current_prefs.get("always_speak", True) and tts.available():
-                                set_state(VoiceState.SPEAKING, message="Wake word recognized.")
-                                if not speak("Yes, I am listening."):
+                                if not speak("Yes, I am listening.", message="Wake word recognized."):
                                     continue
                                 set_state(VoiceState.LISTENING_FOR_COMMAND, message="Listening for command...")
                             follow, follow_pcm = capture(6.0, mic_target, max(0.0005, user_sens * 0.6))
@@ -783,7 +808,6 @@ def main() -> int:
                     close_stream()
                     set_state(VoiceState.INTERRUPTED)
                     if prefs.get("always_speak", True) and tts.available():
-                        set_state(VoiceState.SPEAKING)
                         speak("Okay, standing by.")
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD if prefs.get("wake_enabled") else VoiceState.DISABLED)
                     continue
@@ -791,7 +815,6 @@ def main() -> int:
                 if not desktop_session_active() or is_screen_locked():
                     close_stream()
                     if tts.available() and prefs.get("always_speak", True):
-                        set_state(VoiceState.SPEAKING)
                         speak("Please unlock the screen and repeat your command.")
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                     continue

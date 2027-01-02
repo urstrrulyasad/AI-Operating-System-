@@ -39,6 +39,10 @@ try {
   });
   await page.goto('http://127.0.0.1:' + server.httpServer.address().port);
   const command = page.getByLabel('Ask Vision');
+  const stopSpeech = page.getByRole('button',{name:'Stop speaking'});
+  const first = 'a'.repeat(32);
+  const second = 'b'.repeat(32);
+  const speaking = playback_id => ({type:'voice_state', state:'speaking', playback_id});
   const mic = page.locator('.deck-controls button[aria-label*=micr i]');
   const label = page.locator('.core-label');
   await page.waitForFunction(() => window.links.length === 1);
@@ -49,6 +53,8 @@ try {
   await page.waitForFunction(() => typeof window.finishStatus === 'function');
   await page.getByText('VOICE AVAILABLE',{exact:true}).waitFor();
   await command.fill('draft');
+  await page.evaluate(msg => window.links[0].receive(msg), speaking(first));
+  await stopSpeech.waitFor();
   await mic.click();
   assert.deepEqual(await page.evaluate(() => window.sent), [{type:'voice_mute',muted:true}]);
   await page.evaluate(() => {
@@ -62,7 +68,10 @@ try {
     type:'approval_request', approval:{approval_id:'old',tool_name:'example',preview:'Old request'}
   }));
   await page.getByText('Old request').waitFor();
+  await page.evaluate(msg => window.links[0].receive(msg), speaking(first));
+  await stopSpeech.waitFor();
   await page.evaluate(() => window.links[0].close());
+  await stopSpeech.waitFor({state:'hidden'});
   await page.getByText('Core disconnected',{exact:true}).first().waitFor();
   assert.equal(await page.getByText('Old request').count(),0, 'no stale approval after disconnect');
   assert(await mic.isDisabled());
@@ -71,12 +80,13 @@ try {
   await page.waitForFunction(() => window.links.length === 2);
   await page.evaluate(() => {
     window.links[1].open();
-    window.links[1].receive(window.hello);
+    window.links[1].receive({...window.hello,voice:{...window.hello.voice,state:'speaking',playback_id:'b'.repeat(32)}});
     // A displaced connection cannot reset the active one.
     window.links[0].receive({type:'voice_state',muted:true,state:'muted'});
     window.links[0].close();
   });
   await page.getByText('VOICE AVAILABLE',{exact:true}).waitFor();
+  await stopSpeech.waitFor();
   assert.equal(await command.inputValue(), 'draft');
   assert.equal(await page.evaluate(() => window.sent.length),1, 'no automatic replay');
   await command.press('Enter');
@@ -89,6 +99,40 @@ try {
   await receive({type:'user_message',text:'draft',source:'text'});
   await receive({type:'state',state:'thinking'});
   await progress(1234, 0);
+  const task = page.getByRole('button',{name:'Stop task'});
+  await task.waitFor();
+  const a = await task.boundingBox(), b = await stopSpeech.boundingBox();
+  assert(a.x + a.width <= b.x || a.y + a.height <= b.y, 'stop controls cannot overlap');
+  await stopSpeech.click();
+  assert.deepEqual(await page.evaluate(() => window.sent.slice(2)), [{type:'stop_speech', playback_id:second}]);
+  assert(await stopSpeech.isVisible(), 'wait for playback acknowledgement');
+  assert.equal(await mic.getAttribute('aria-pressed'),'false');
+  await receive(speaking(first));
+  await page.evaluate(() => window.finishStatus());
+  await stopSpeech.click();
+  assert.deepEqual(await page.evaluate(() => window.sent.at(-1)),{type:'stop_speech',playback_id:first});
+  await stopSpeech.evaluate(button => {
+    const ws = window.links.at(-1);
+    ws.receive({type:'voice_state',state:'idle'});
+    button.click(); // Same turn, before React has removed this stale control.
+  });
+  await stopSpeech.waitFor({state:'hidden'});
+  assert.equal(await page.evaluate(() => window.sent.length),4);
+  for (const id of [undefined,null,first.toUpperCase(),first+'0',first.slice(1)]) {
+    await receive(speaking(id));
+    assert.equal(await stopSpeech.count(),0);
+  }
+  await receive(speaking(second));
+  await stopSpeech.waitFor();
+  await stopSpeech.evaluate(button => {
+    window.links.at(-1).readyState = 2;
+    button.click();
+    window.links.at(-1).readyState = 1;
+  });
+  assert.equal(await page.evaluate(() => window.sent.length),4,'no send while closing');
+  assert.deepEqual(await page.evaluate(() => window.posts),[]);
+  await receive({type:'voice_state',state:'idle',playback_id:second});
+  await stopSpeech.waitFor({state:'hidden'});
   await status.getByText('Generating response',{exact:true}).waitFor();
   await status.getByText('Waiting for model output',{exact:true}).waitFor();
   assert.equal(await elapsed.textContent(),'1s elapsed');
@@ -129,7 +173,7 @@ try {
   await page.evaluate(() => window.links.at(-1).close());
   await elapsed.waitFor({state:'hidden'});
   assert.deepEqual(errors,[]);
-  console.log('PASS: handshake, mute/poll ordering, disconnect, approval cleanup, reconnect, draft delivery and inference progress cleanup');
+  console.log('PASS: handshake, mute/poll ordering, disconnect, approval cleanup, reconnect, draft delivery, playback-scoped stops and inference progress cleanup');
 } finally {
   await browser?.close();
   await server.close();

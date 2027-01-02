@@ -75,6 +75,7 @@ class ApprovalDecisionRequest(BaseModel):
 
 
 class VoiceEventRequest(BaseModel):
+    playback_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     state: str = Field(..., max_length=32)
     transcript: str | None = Field(default=None, max_length=2000)
     message: str | None = Field(default=None, max_length=500)
@@ -172,6 +173,7 @@ def create_app(
     mute_marker = cfg.data_dir / "voice-muted"
     voice_status: dict[str, Any] = {
         "enabled": cfg.voice.enabled,
+        "playback_id": None,
         "state": "idle",
         "message": None,
         "wake_word": cfg.voice.wake_word,
@@ -547,20 +549,23 @@ def create_app(
         return {"count": len(agents_list), "agents": agents_list}
 
     @app.get("/api/voice/control")
-    async def api_voice_control() -> dict[str, bool]:
-        return {"muted": bool(voice_status["muted"]) or _integrity_locked()}
+    async def api_voice_control() -> dict[str, Any]:
+        muted = bool(voice_status["muted"]) or _integrity_locked()
+        return {"muted": muted, "playback_id": None if muted else voice_status["playback_id"]}
 
     @app.post("/api/voice/event")
     async def api_voice_event(body: VoiceEventRequest) -> dict[str, Any]:
         state = "muted" if voice_status["muted"] else body.state
         voice_status["state"] = state
+        voice_status["playback_id"] = body.playback_id if state == "speaking" else None
         voice_status["message"] = None if voice_status["muted"] else body.message
         if body.audio_available is not None:
             voice_status["audio_available"] = body.audio_available
         elif body.state == "audio_unavailable":
             voice_status["audio_available"] = False
         await ws_manager.broadcast(
-            {"type": "voice_state", "state": state, "transcript": body.transcript,
+            {"type": "voice_state", "state": state, "playback_id": voice_status["playback_id"],
+             "transcript": body.transcript,
              "message": voice_status["message"], "audio_available": voice_status["audio_available"],
              "muted": voice_status["muted"]}
         )
@@ -624,6 +629,13 @@ def create_app(
                     )
                 elif mtype == "cancel":
                     agent.cancel()
+                elif mtype == "stop_speech":
+                    # Playback belongs to the shared local speaker, not the active
+                    # agent task. An old frame must never silence the next utterance.
+                    current = voice_status["playback_id"]
+                    if current is not None and data.get("playback_id") == current:
+                        voice_status["playback_id"] = None
+                        # Do not report idle until the voice process acknowledges it.
                 elif mtype == "voice_mute":
                     requested = data.get("muted")
                     if not isinstance(requested, bool):
@@ -642,6 +654,7 @@ def create_app(
                         # Fail closed even if persistence is unavailable.
                         voice_status["muted"] = True
                         await websocket.send_json({"type": "error", "message": "Could not persist microphone privacy setting."})
+                    voice_status["playback_id"] = None
                     voice_status["state"] = "muted" if voice_status["muted"] else "idle"
                     voice_status["message"] = None
                     await ws_manager.broadcast(

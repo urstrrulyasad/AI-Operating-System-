@@ -64,6 +64,7 @@ export const App: React.FC = () => {
         onOpenTerminal={() => setTermOpen(true)}
         onOpenSettings={() => setStatusOpen(true)}
         onCancel={vision.cancelTask}
+        onStopSpeech={vision.stopSpeech}
       />
 
       <ApprovalModal approval={vision.approvals[0] || null} onResolve={vision.resolveApproval} />

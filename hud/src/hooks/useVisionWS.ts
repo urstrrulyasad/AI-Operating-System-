@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { activePlayback } from '../types';
 import type {
   AgentState,
   AuditEntry,
@@ -18,6 +19,7 @@ export function useVisionWS() {
   // Only a socket that sent its initial daemon snapshot owns the controls.
   const session = useRef<WebSocket | null>(null);
   const pendingPoll = useRef<AbortController | null>(null);
+  const playback = useRef<string | null>(null);
   const voiceRevision = useRef(0);
   const integrityRevision = useRef(0);
   const inferenceAllowed = useRef(false);
@@ -77,7 +79,10 @@ export function useVisionWS() {
         setLlmOnline(Boolean(s.model.online));
         // A poll started before an acknowledgement cannot undo a mute or integrity alert.
         if (integrityAtStart === integrityRevision.current) setIntegrity(s.integrity);
-        if (voiceAtStart === voiceRevision.current) setVoice(s.voice);
+        if (voiceAtStart === voiceRevision.current && s.voice) {
+          playback.current = activePlayback(s.voice);
+          setVoice(s.voice);
+        }
         setStats(s.stats);
         setAuditValid(Boolean(s.audit_chain_valid));
       }
@@ -128,6 +133,7 @@ export function useVisionWS() {
               void refreshSidePanels();
               setModelId('Vision Core Engine');
               setIntegrity(msg.integrity);
+              playback.current = activePlayback(msg.voice);
               setVoice(msg.voice);
               if (msg.hud_theme === 'jarvis-cyan' || msg.hud_theme === 'vision-crimson') {
                 setTheme(msg.hud_theme);
@@ -160,9 +166,11 @@ export function useVisionWS() {
               break;
             case 'voice_state':
               voiceRevision.current++;
+              playback.current = activePlayback(msg);
               setVoice((prev) => ({
                 ...prev,
                 state: msg.state ?? prev.state,
+                playback_id: activePlayback(msg),
                 message: typeof msg.message === 'string' ? msg.message : null,
                 muted: typeof msg.muted === 'boolean' ? msg.muted : prev.muted,
                 audio_available: typeof msg.audio_available === 'boolean' ? msg.audio_available : msg.state === 'audio_unavailable' ? false : prev.audio_available,
@@ -318,6 +326,13 @@ export function useVisionWS() {
     }
   }, []);
 
+  // Check the displayed reply against the latest frame, even before React re-renders.
+  const stopSpeech = useCallback((id: string) => {
+    const ws = session.current;
+    if (!id || playback.current !== id || ws?.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'stop_speech', playback_id: id }));
+  }, []);
+
   const toggleMute = useCallback(() => {
     if (session.current?.readyState === WebSocket.OPEN) {
       session.current.send(JSON.stringify({ type: 'voice_mute', muted: !voice.muted }));
@@ -347,6 +362,7 @@ export function useVisionWS() {
     sendPrompt,
     resolveApproval,
     cancelTask,
+    stopSpeech,
     toggleMute,
     refreshSidePanels,
   };
