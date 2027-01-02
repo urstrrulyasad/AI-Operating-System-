@@ -112,3 +112,23 @@ export interface InferenceProgress {
   elapsedSeconds: number;
   receiving: boolean;
 }
+
+/** Last validated stream for the current task, not task duration or decode rate. */
+export interface InferenceTiming {
+  first_content_ms: number;
+  stream_ms: number;
+}
+
+export function activeInferenceTiming(value: unknown): InferenceTiming | null {
+  if (!value || typeof value !== 'object') return null;
+  const t = value as Partial<InferenceTiming>;
+  const first = t.first_content_ms, total = t.stream_ms;
+  if (typeof first !== 'number' || typeof total !== 'number'
+    || !Number.isFinite(first) || !Number.isFinite(total)
+    || first < 0 || first > total || total > 100000) return null;
+  return {first_content_ms: first, stream_ms: total};
+}
+
+export function activeDecodeRate(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value < 100000 ? value : 0;
+}

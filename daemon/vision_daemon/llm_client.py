@@ -24,6 +24,22 @@ class LLMResponse:
     raw_text: str
     tokens_per_sec: float = 0.0
     latency_ms: float = 0.0
+    first_content_ms: float | None = None
+
+    def stream_timing(self) -> dict[str, float] | None:
+        return validated_stream_timing({"first_content_ms": self.first_content_ms,
+                                        "stream_ms": self.latency_ms})
+
+
+def validated_stream_timing(value: Any) -> dict[str, float] | None:
+    """Accept only finite, bounded metadata; never copy arbitrary fields."""
+    if not isinstance(value, dict):
+        return None
+    first, total = value.get("first_content_ms"), value.get("stream_ms")
+    if (type(first) not in (int, float) or type(total) not in (int, float)
+            or not 0 <= first <= total <= 100_000):
+        return None
+    return {"first_content_ms": round(float(first), 1), "stream_ms": round(float(total), 1)}
 
 
 class LLMUnavailableError(RuntimeError):
@@ -112,6 +128,7 @@ class LlamaServerClient:
         chunks: list[str] = []
         chars = 0
         received = 0
+        first_content_ms: float | None = None
         timings: dict[str, Any] = {}
         finished = False
         done = False
@@ -191,6 +208,7 @@ class LlamaServerClient:
                                     chunks.append(delta)
                                     received += 1
                                     if received == 1:
+                                        first_content_ms = (time.perf_counter() - t0) * 1000.0
                                         first_content.set()
         except (httpx.HTTPError, TimeoutError, ValueError, TypeError, AttributeError, RecursionError) as exc:
             raise LLMUnavailableError(f"Vision Core generation failed: {type(exc).__name__}") from exc
@@ -203,7 +221,6 @@ class LlamaServerClient:
         if not (finished and done):
             raise LLMUnavailableError("Vision Core stream ended before generation completed.")
 
-        elapsed = max(0.001, time.perf_counter() - t0)
         raw_text = "".join(chunks)
         # A truncated, malformed, or reasoning-only response must not become a
         # tool call or a visible reply through the legacy plain-text fallback.
@@ -226,5 +243,6 @@ class LlamaServerClient:
             envelope=envelope,
             raw_text=raw_text,
             tokens_per_sec=round(tps, 1),
-            latency_ms=round(elapsed * 1000.0, 1),
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+            first_content_ms=round(first_content_ms, 1) if first_content_ms is not None else None,
         )

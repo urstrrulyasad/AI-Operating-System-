@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { activePlayback } from '../types';
+import { activePlayback, activeInferenceTiming, activeDecodeRate } from '../types';
 import type {
   AgentState,
   AuditEntry,
@@ -7,6 +7,7 @@ import type {
   HudTheme,
   IntegrityReport,
   InferenceProgress,
+  InferenceTiming,
   PendingApproval,
   ReminderItem,
   SystemStats,
@@ -25,6 +26,7 @@ export function useVisionWS() {
   const inferenceAllowed = useRef(false);
   const cancelled = useRef(false);
   const [inferenceProgress, setInferenceProgress] = useState<InferenceProgress | null>(null);
+  const [inferenceTiming, setInferenceTiming] = useState<InferenceTiming | null>(null);
   const [connected, setConnected] = useState(false);
   const [agentState, setAgentState] = useState<AgentState>('idle');
   const [activeTool, setActiveTool] = useState<string | null>(null);
@@ -145,7 +147,9 @@ export function useVisionWS() {
                 setActiveTool(p.tool || null);
                 setTaskOutcome(p.outcome || 'idle');
                 setLiveSteps(Array.isArray(p.steps) ? p.steps : []);
-                if (Number(p.tokens_per_sec) > 0) setTokensPerSec(Number(p.tokens_per_sec));
+                const measured = !['running','cancelled','failed','partial'].includes(p.outcome);
+                setInferenceTiming(measured ? activeInferenceTiming(p.inference_timing) : null);
+                setTokensPerSec(measured ? activeDecodeRate(p.tokens_per_sec) : 0);
                 setMessages([
                   ...(p.request ? [{id:'restored-request',role:'user' as const,text:String(p.request),ts:Number(p.started_at||0)*1000}] : []),
                   ...(p.reply ? [{id:'restored-reply',role:'assistant' as const,text:String(p.reply),ts:Number(p.finished_at||0)*1000}] : []),
@@ -180,6 +184,8 @@ export function useVisionWS() {
               cancelled.current = false;
               inferenceAllowed.current = false;
               setInferenceProgress(null);
+              setInferenceTiming(null);
+              setTokensPerSec(0);
               setLiveSteps([]);
               setTaskOutcome('running');
               setMessages((prev) => [...prev.slice(-99),
@@ -206,17 +212,20 @@ export function useVisionWS() {
                 ? prev : {elapsedSeconds, receiving});
               break;
             }
-            case 'reply':
+            case 'reply': {
               inferenceAllowed.current = false;
               setInferenceProgress(null);
               setTaskOutcome(String(msg.task_status || 'answered'));
-              if (Number(msg.tokens_per_sec) > 0) setTokensPerSec(Number(msg.tokens_per_sec));
+              const measured = !cancelled.current && !['cancelled','failed','partial'].includes(msg.task_status);
+              const decodeRate = measured ? activeDecodeRate(msg.tokens_per_sec) : 0;
+              setInferenceTiming(measured ? activeInferenceTiming(msg.inference_timing) : null);
+              setTokensPerSec(decodeRate);
               setMessages((prev) => [...prev.slice(-99),
                 {
                   id: `a-${Date.now()}-${Math.random()}`,
                   role: 'assistant',
                   text: msg.text,
-                  tokensPerSec: Number(msg.tokens_per_sec || 0),
+                  tokensPerSec: decodeRate,
                   steps: (msg.steps || []) as ToolStep[],
                   ts: Date.now(),
                 },
@@ -224,6 +233,7 @@ export function useVisionWS() {
               // Retain the completed steps until the next request.
               refreshSidePanels();
               break;
+            }
             case 'approval_request':
               setApprovals((prev) => [...prev, msg.approval as PendingApproval]);
               break;
@@ -242,6 +252,8 @@ export function useVisionWS() {
               refreshSidePanels();
               break;
             case 'integrity_alert':
+              setInferenceTiming(null);
+              setTokensPerSec(0);
               integrityRevision.current++;
               setIntegrity(msg.report);
               setMessages((prev) => [...prev.slice(-99),
@@ -256,6 +268,8 @@ export function useVisionWS() {
             case 'error':
               inferenceAllowed.current = false;
               setInferenceProgress(null);
+              setInferenceTiming(null);
+              setTokensPerSec(0);
               setMessages((prev) => [...prev.slice(-99),
                 { id: `err-${Date.now()}`, role: 'system', text: msg.message, ts: Date.now() },
               ]);
@@ -275,6 +289,8 @@ export function useVisionWS() {
         inferenceAllowed.current = false;
         cancelled.current = false;
         setInferenceProgress(null);
+        setInferenceTiming(null);
+        setTokensPerSec(0);
         setConnected(false);
         setIntegrity(null);
         setLlmOnline(false);
@@ -304,6 +320,8 @@ export function useVisionWS() {
     if (!trimmed || ws?.readyState !== WebSocket.OPEN) return false;
     inferenceAllowed.current = false;
     setInferenceProgress(null);
+    setInferenceTiming(null);
+    setTokensPerSec(0);
     ws.send(JSON.stringify({ type: 'ask', text: trimmed, source }));
     return true;
   }, []);
@@ -319,6 +337,8 @@ export function useVisionWS() {
     cancelled.current = true;
     inferenceAllowed.current = false;
     setInferenceProgress(null);
+    setInferenceTiming(null);
+    setTokensPerSec(0);
     if (session.current?.readyState === WebSocket.OPEN) {
       session.current.send(JSON.stringify({ type: 'cancel' }));
     } else {
@@ -342,6 +362,7 @@ export function useVisionWS() {
   return {
     connected,
     inferenceProgress,
+    inferenceTiming,
     agentState,
     activeTool,
     modelId,

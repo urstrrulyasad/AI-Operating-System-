@@ -193,3 +193,57 @@ async def test_stalled_hud_does_not_hold_http_reader_or_survive_response():
         result = await asyncio.wait_for(client.complete([]), 2)
         assert started.is_set() and cleaned.is_set()
         assert result.envelope == {"type": "reply", "text": "private"}
+
+
+@pytest.mark.asyncio
+async def test_validated_stream_timing_is_separate_from_decode_rate(tmp_path):
+    import httpx
+    from vision_daemon.config import load_config
+    from vision_daemon.integrity import IntegrityReport
+    from vision_daemon.main import create_app
+
+    # A metadata-only frame must not start first-content timing. The fixture
+    # spaces each frame by 30 ms, independently of decoder rate.
+    fixture = StreamServer([
+        event("", role="assistant"),
+        event('{"type":"reply",'),
+        event('"text":"Timed answer."}', finish="stop", timings={"predicted_per_second": 12.3}),
+        b"data: [DONE]\n\n",
+    ])
+    async with fixture as local_llm:
+        cfg = replace(load_config(), data_dir=tmp_path,
+                      model=replace(load_config().model, port=local_llm.config.model.port))
+        report = IntegrityReport(True, True, "manifest.sha256", "a" * 64, 7)
+        app = create_app(cfg, llm_client=local_llm, integrity_report=report)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://localhost") as api:
+            # Actual text entry point routes through the local HTTP adapter.
+            response = await api.post("/api/ask", json={"text": "Explain a difficult concept."})
+            assert response.status_code == 200
+            result = response.json()
+            assert result["reply"] == "Timed answer."
+            timing = result["inference_timing"]
+            assert set(timing) == {"first_content_ms", "stream_ms"}
+            assert 20 <= timing["first_content_ms"] < timing["stream_ms"]
+            assert timing["stream_ms"] - timing["first_content_ms"] >= 30
+            assert result["tokens_per_sec"] == 12.3
+            # The shared native status endpoint exposes no timing.
+            assert (await api.get("/api/task-progress")).json() == {"state": "idle"}
+
+            voice = await api.post("/api/voice/tasks", json={"text": "Explain another difficult concept."})
+            assert voice.status_code == 202
+            async with asyncio.timeout(3):
+                while True:
+                    state = (await api.get(f"/api/voice/tasks/{voice.json()['task_id']}")).json()
+                    if state["state"] == "finished":
+                        break
+                    await asyncio.sleep(.01)
+            assert state["result"]["inference_timing"]["first_content_ms"] >= 20
+
+            # A content chunk was received, but without the terminal stop
+            # and DONE validation it must not publish a completed timing.
+            fixture.frames = [event('{"type":"reply","text":"unvalidated"}')]
+            failed = (await api.post("/api/ask", json={"text":"Explain a third concept."})).json()
+            assert failed["task_status"] == "failed"
+            assert failed["inference_timing"] is None
+            assert failed["tokens_per_sec"] == 0.0

@@ -2,12 +2,13 @@ import React, { useState } from 'react';
 import { Activity, ArrowUpRight, Battery, Check, ChevronRight, Cpu, Folder, Globe2, HardDrive, Maximize2, Mic, MicOff, Minimize2, Send, Settings, ShieldCheck, ShieldAlert, Square, Terminal, Wifi, WifiOff } from 'lucide-react';
 import {LiveWorkspacePreview} from './LiveWorkspacePreview';
 import { activePlayback } from '../types';
-import type { AgentState, AuditEntry, ChatEntry, InferenceProgress, IntegrityReport, SystemStats, ToolStep, VoiceStatus } from '../types';
+import type { AgentState, AuditEntry, ChatEntry, InferenceProgress, InferenceTiming, IntegrityReport, SystemStats, ToolStep, VoiceStatus } from '../types';
 
 interface Props {
   connected: boolean; state: AgentState; voice: VoiceStatus; activeTool: string | null;
   liveSteps: ToolStep[]; audit: AuditEntry[]; stats: SystemStats | null; integrity: IntegrityReport | null;
   inferenceProgress?: InferenceProgress | null;
+  inferenceTiming?: InferenceTiming | null;
   messages: ChatEntry[]; tokensPerSec: number; llmOnline: boolean; compact: boolean;
   onOpenDesktop: () => void; modeSwitching?: boolean; modeError?: string; taskOutcome?: string;
   onToggleCompact: () => void; onToggleMute: () => void; onOpenTerminal: () => void;
@@ -22,11 +23,20 @@ const states: Record<string, string> = {
   transcribing: 'Recognizing speech', mic_overloaded: 'Check microphone', error: 'Attention required',
   muted: 'Microphone paused', disabled: 'Voice disabled',
 };
+const nonnegative = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const percentage = (value: unknown): number | null =>
+  nonnegative(value) && value <= 100 ? value : null;
+const capacityDetail = (used: unknown, total: unknown, precision: number): string =>
+  nonnegative(used) && nonnegative(total) && total > 0 && used <= total
+    ? `${used.toFixed(precision)} / ${total.toFixed(precision)} GiB` : 'Not available';
+
 function Gauge({ label, value, detail, icon: Icon }: {label: string; value: number | null; detail: string; icon: typeof Cpu}) {
-  const n = value == null ? 0 : Math.max(0, Math.min(100, value));
+  const measured = percentage(value);
+  const n = measured ?? 0;
   return <div className="vision-gauge">
     <div className="gauge-ring" style={{background: `conic-gradient(var(--vision-accent) ${n * 3.6}deg, #183044 0deg)`}}>
-      <div><Icon size={16}/><strong>{value == null ? '—' : `${Math.round(n)}%`}</strong></div>
+      <div><Icon size={16}/><strong>{measured == null ? '—' : `${Math.round(n)}%`}</strong></div>
     </div>
     <div className="gauge-copy"><span>{label}</span><small>{detail}</small></div>
   </div>;
@@ -132,11 +142,11 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
         </div>
         <div hidden={sideTab!=='workspace'}><LiveWorkspacePreview busy={busy} outcome={p.taskOutcome} activeTool={p.activeTool} visible={sideTab==='workspace'&&!p.compact&&!p.modeSwitching} onOpenDesktop={p.onOpenDesktop}/></div>
         {sideTab==='system'&&<><div className="panel-heading"><Cpu size={15}/> SYSTEM TELEMETRY</div>
-        <Gauge label="Processor" value={p.stats?.cpu_percent??null} detail={p.stats?`${p.stats.cpu_cores_logical} logical threads`:'Not available'} icon={Cpu}/>
-        <Gauge label="Memory" value={p.stats?.ram_percent??null} detail={p.stats?`${p.stats.ram_used_gb.toFixed(1)} / ${p.stats.ram_total_gb.toFixed(1)} GiB`:'Not available'} icon={Activity}/>
-        <Gauge label="Storage" value={p.stats?.disk_percent??null} detail={p.stats?`${p.stats.disk_used_gb.toFixed(0)} / ${p.stats.disk_total_gb.toFixed(0)} GiB`:'Not available'} icon={HardDrive}/>
-        <div className="inference-card"><div className="panel-heading"><ArrowUpRight size={15}/> INFERENCE</div><strong>{p.tokensPerSec>0?p.tokensPerSec.toFixed(1):'—'} <small>tok/s</small></strong><span>{p.tokensPerSec>0?'Last measured generation':'No generation measured'}</span><div className="mini-status"><span className={p.llmOnline?'live-dot':'offline-dot'}/>{p.llmOnline?'Local model online':'Model not ready'}</div></div>
-        <div className="power-line"><Battery size={17}/><span>{p.stats?.battery?`${Math.round(p.stats.battery.percent)}% · ${p.stats.battery.plugged?'AC power':'Battery power'}`:'Power status unavailable'}</span></div>
+        <Gauge label="Processor" value={percentage(p.stats?.cpu_percent)} detail={Number.isSafeInteger(p.stats?.cpu_cores_logical)&&p.stats!.cpu_cores_logical>0?`${p.stats!.cpu_cores_logical} logical threads`:'Not available'} icon={Cpu}/>
+        <Gauge label="Memory" value={percentage(p.stats?.ram_percent)} detail={capacityDetail(p.stats?.ram_used_gb,p.stats?.ram_total_gb,1)} icon={Activity}/>
+        <Gauge label="Storage" value={percentage(p.stats?.disk_percent)} detail={capacityDetail(p.stats?.disk_used_gb,p.stats?.disk_total_gb,0)} icon={HardDrive}/>
+        <div className="inference-card"><div className="panel-heading"><ArrowUpRight size={15}/> INFERENCE</div><strong>{p.tokensPerSec>0?p.tokensPerSec.toFixed(1):'—'} <small>tok/s</small></strong><span>{p.tokensPerSec>0?'Last measured generation':'No generation measured'}</span>{p.connected&&p.inferenceTiming&&<span data-testid="inference-timing">Last validated model stream: first content {p.inferenceTiming.first_content_ms.toFixed(0)} ms · total {p.inferenceTiming.stream_ms.toFixed(0)} ms</span>}<div className="mini-status"><span className={p.llmOnline?'live-dot':'offline-dot'}/>{p.llmOnline?'Local model online':'Model not ready'}</div></div>
+        <div className="power-line"><Battery size={17}/><span>{percentage(p.stats?.battery?.percent)!==null&&typeof p.stats?.battery?.plugged==='boolean'?`${Math.round(p.stats.battery.percent)}% · ${p.stats.battery.plugged?'AC power':'Battery power'}`:'Power status unavailable'}</span></div>
       </>}
         {sideTab==='workspace'&&<div className="workspace-summary"><div className="panel-heading"><Activity size={14}/> LIVE TASK STATUS</div><strong>{busy?label:p.taskOutcome&&p.taskOutcome!=='idle'?readable(p.taskOutcome):'Standby'}</strong><small>{p.liveSteps.length} recorded steps · {p.tokensPerSec>0?p.tokensPerSec.toFixed(1)+' tok/s':'No generation measured'}</small><button className="preview-desktop" onClick={()=>setSideTab('system')}>View system telemetry ↗</button></div>}
       </aside>

@@ -40,7 +40,7 @@ def test_progress_metadata_and_reconnect():
     p.observe({"type": "state", "state": "idle"})
     assert p.snapshot("work")["outcome"] == "cancelled"
     assert p.snapshot("work")["steps"][0]["tool"] == "file_read"
-    assert p.snapshot("work")["tokens_per_sec"] == 30.0
+    assert p.snapshot("work")["tokens_per_sec"] == 0.0
     p.observe({"type": "user_message", "text": "New task", "session_id": "work"})
     assert p.public_status()["steps_done"] == 0 and p.snapshot("work")["reply"] == ""
 
@@ -186,3 +186,47 @@ def test_state_only_event_stream(tmp_path):
         assert await anext(response.body_iterator) == "data: idle\n\n"
         await response.body_iterator.aclose()
     asyncio.run(run())
+
+
+def test_timing_snapshot_is_session_scoped_and_cleared_on_new_task(tmp_path):
+    from test_agent_and_api import _make_app
+    app = _make_app(tmp_path, [])
+    async def complete(messages):
+        return LLMResponse({"type": "reply", "text": "Timed."}, "{}", 25.0, 314.2, 102.5)
+    app.state.agent.llm.complete = complete
+    timing = {"first_content_ms": 102.5, "stream_ms": 314.2}
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws?session_id=work") as ws:
+            assert ws.receive_json()["task_progress"]["inference_timing"] is None
+            ws.send_json({"type":"ask", "text":"Explain a complex idea."})
+            while True:
+                event = ws.receive_json()
+                if event["type"] == "reply":
+                    break
+            assert event["inference_timing"] == timing
+        with client.websocket_connect("/ws?session_id=other") as other:
+            snapshot = other.receive_json()["task_progress"]
+            assert snapshot["inference_timing"] is None
+            assert snapshot["tokens_per_sec"] == 0.0
+        with client.websocket_connect("/ws?session_id=work") as same:
+            snapshot = same.receive_json()["task_progress"]
+            assert snapshot["inference_timing"] == timing
+            assert snapshot["tokens_per_sec"] == 25.0
+
+    progress = TaskProgress()
+    progress.observe({"type":"user_message", "session_id":"work"})
+    progress.observe({"type":"reply", "session_id":"work", "inference_timing":{**timing,"private":"never copy"}, "tokens_per_sec":25.0})
+    assert progress.snapshot("work")["inference_timing"] == timing
+    assert progress.snapshot("work")["tokens_per_sec"] == 25.0
+    assert progress.snapshot("other")["inference_timing"] is None
+    progress.observe({"type":"user_message", "session_id":"work"})
+    assert progress.snapshot("work")["inference_timing"] is None
+    assert progress.snapshot("work")["tokens_per_sec"] == 0.0
+    progress.observe({"type":"reply", "session_id":"work", "task_status":"cancelled", "inference_timing":timing,
+                      "tokens_per_sec":25.0})
+    assert progress.snapshot("work")["inference_timing"] is None
+    assert progress.snapshot("work")["tokens_per_sec"] == 0.0
+    for bad in [dict(first_content_ms=400,stream_ms=10), dict(first_content_ms=False,stream_ms=10),
+                dict(first_content_ms=float("nan"),stream_ms=10), dict(first_content_ms=1,stream_ms=float("inf"))]:
+        progress.observe({"type":"reply","session_id":"work","inference_timing":bad})
+        assert progress.snapshot("work")["inference_timing"] is None

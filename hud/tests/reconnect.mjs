@@ -147,11 +147,33 @@ try {
   await receive({type:'state',state:'thinking'});
   await progress(1400,1);
   await elapsed.waitFor();
-  await receive({type:'reply',text:'Complete'});
+  await receive({type:'reply',text:'Complete',tokens_per_sec:25.1,
+    inference_timing:{first_content_ms:125.4,stream_ms:610.9,private:'never display'}});
   await elapsed.waitFor({state:'hidden'});
+  await page.getByRole('button',{name:'System',exact:true}).click();
+  const timing = page.getByTestId('inference-timing');
+  await timing.waitFor();
+  assert.equal(await page.locator('.vision-gauge').getByText('Not available',{exact:true}).count(),3);
+  assert.equal(await page.locator('.vision-gauge').getByText('—',{exact:true}).count(),3);
+  await receive({type:'telemetry',stats:{hostname:'full fixture',os:'fixture',cpu_percent:10,cpu_cores_logical:4,
+    cpu_cores_physical:2,ram_used_gb:2,ram_total_gb:8,ram_percent:25,
+    disk_used_gb:10,disk_total_gb:100,disk_percent:10,uptime_minutes:1,battery:{percent:80,plugged:true}}});
+  await page.getByText('2.0 / 8.0 GiB',{exact:true}).waitFor();
+  await page.getByText('80% · AC power',{exact:true}).waitFor();
+  await receive({type:'telemetry',stats:{hostname:'bad fixture',cpu_percent:101,cpu_cores_logical:-1,
+    ram_percent:-1,ram_used_gb:'bad',ram_total_gb:8,disk_percent:null,disk_used_gb:1,disk_total_gb:0,
+    battery:{percent:'bad',plugged:true}}});
+  await page.getByText('Power status unavailable',{exact:true}).waitFor();
+  assert.equal(await page.locator('.vision-gauge').getByText('Not available',{exact:true}).count(),3);
+  assert.equal(await page.locator('.vision-gauge').getByText('—',{exact:true}).count(),3);
+  assert.equal(await timing.textContent(),'Last validated model stream: first content 125 ms · total 611 ms');
+  await page.getByText('Last measured generation',{exact:true}).waitFor();
+  assert.equal(await page.getByText('never display',{exact:true}).count(),0);
   await progress(2000,2);
   assert.equal(await elapsed.count(),0,'late progress after reply ignored');
   await receive({type:'user_message',text:'new request'});
+  await timing.waitFor({state:'hidden'});
+  await page.getByText('No generation measured',{exact:true}).waitFor();
   await receive({type:'state',state:'thinking'});
   await progress(1000,0);
   await elapsed.waitFor();
@@ -161,10 +183,16 @@ try {
   await receive({type:'state',state:'thinking'});
   await progress(4000,20);
   assert.equal(await elapsed.count(),0,'late progress after cancel ignored');
+  await receive({type:'reply',text:'Stopped.',task_status:'cancelled',tokens_per_sec:25.1,
+    inference_timing:{first_content_ms:80,stream_ms:100}});
+  assert.equal(await timing.count(),0,'cancelled response cannot show timing');
+  await page.getByText('No generation measured',{exact:true}).waitFor();
   await receive({type:'user_message',text:'replacement'});
   await receive({type:'state',state:'thinking'});
   await progress(1000,1);
   await elapsed.waitFor();
+  await receive({type:'reply',text:'Invalid fixture',inference_timing:{first_content_ms:900,stream_ms:100}});
+  assert.equal(await timing.count(),0,'malformed timing hidden');
   await receive({type:'user_message',text:'latest'});
   await elapsed.waitFor({state:'hidden'});
   await receive({type:'state',state:'thinking'});
@@ -172,6 +200,19 @@ try {
   await elapsed.waitFor();
   await page.evaluate(() => window.links.at(-1).close());
   await elapsed.waitFor({state:'hidden'});
+  await timing.waitFor({state:'hidden'});
+  await page.waitForFunction(() => window.links.length === 3);
+  await page.evaluate(() => {
+    const ws = window.links.at(-1);
+    ws.open();
+    ws.receive({...window.hello,task_progress:{state:'idle',outcome:'answered',
+      reply:'Recovered response',tokens_per_sec:18.6,
+      inference_timing:{first_content_ms:180,stream_ms:730}}});
+  });
+  await timing.waitFor();
+  assert.equal(await timing.textContent(),'Last validated model stream: first content 180 ms · total 730 ms');
+  await page.evaluate(() => window.links.at(-1).close());
+  await timing.waitFor({state:'hidden'});
   assert.deepEqual(errors,[]);
   console.log('PASS: handshake, mute/poll ordering, disconnect, approval cleanup, reconnect, draft delivery, playback-scoped stops and inference progress cleanup');
 } finally {
