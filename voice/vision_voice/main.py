@@ -38,7 +38,6 @@ from .audio_io import (
     prepare_pcm_clip,
     probe_audio,
     select_best_microphone,
-    select_best_speaker,
 )
 from .keyword_spotter import WakeFilter, SEALED_MODELS
 from .prefs import load_voice_prefs, redact_log_text, save_voice_prefs, write_voice_status
@@ -188,13 +187,17 @@ def _rss_mb() -> float:
     return 0.0
 
 
-def _daemon_reachable(daemon_url: str) -> bool:
+def _daemon_reachable(daemon_url: str, client: httpx.Client | None = None) -> bool:
     try:
-        with httpx.Client(timeout=2.0, trust_env=False) as client:
-            response = client.get(f"{daemon_url}/api/verify")
-            response.raise_for_status()
-            data = response.json()
-            return data.get("verified") is True or data.get("enforced") is False
+        if client is None:
+            with httpx.Client(timeout=2.0, trust_env=False) as temporary:
+                response = temporary.get(f"{daemon_url}/api/verify")
+        else:
+            client.cookies.clear()
+            response = client.get(f"{daemon_url}/api/verify", timeout=2.0)
+        response.raise_for_status()
+        data = response.json()
+        return data.get("verified") is True or data.get("enforced") is False
     except Exception:
         return False
 
@@ -206,6 +209,7 @@ def _voice_paused(daemon_url: str, client: httpx.Client | None = None) -> bool:
             with httpx.Client(timeout=1.0, trust_env=False) as temporary:
                 response = temporary.get(f"{daemon_url}/api/voice/control")
         else:
+            client.cookies.clear()
             response = client.get(f"{daemon_url}/api/voice/control")
         response.raise_for_status()
         return response.json().get("muted") is not False
@@ -216,6 +220,7 @@ def _voice_paused(daemon_url: str, client: httpx.Client | None = None) -> bool:
 def _playback_stopped(daemon_url: str, client: httpx.Client, playback_id: str) -> bool:
     """A revoked ID, restarted daemon or unverifiable privacy state stops audio."""
     try:
+        client.cookies.clear()
         response = client.get(f"{daemon_url}/api/voice/control", timeout=0.25)
         response.raise_for_status()
         control = response.json()
@@ -226,14 +231,16 @@ def _playback_stopped(daemon_url: str, client: httpx.Client, playback_id: str) -
 
 def _post_event(daemon_url: str, hud_state: str, transcript: str | None = None,
                 message: str | None = None, audio_available: bool | None = None,
-                playback_id: str | None = None) -> None:
+                playback_id: str | None = None, client: httpx.Client | None = None) -> None:
+    payload = {"state": hud_state, "transcript": transcript, "message": message,
+               "audio_available": audio_available, "playback_id": playback_id}
     try:
-        with httpx.Client(timeout=2.0, trust_env=False) as client:
-            client.post(
-                f"{daemon_url}/api/voice/event",
-                json={"state": hud_state, "transcript": transcript, "message": message,
-                      "audio_available": audio_available, "playback_id": playback_id},
-            )
+        if client is None:
+            with httpx.Client(timeout=2.0, trust_env=False) as temporary:
+                temporary.post(f"{daemon_url}/api/voice/event", json=payload)
+        else:
+            client.cookies.clear()
+            client.post(f"{daemon_url}/api/voice/event", json=payload, timeout=2.0)
     except Exception:
         pass
 
@@ -308,6 +315,7 @@ def main() -> int:
     last_privacy_check = -10.0
     privacy_paused = True
     privacy_client = httpx.Client(timeout=1.0, trust_env=False)
+    control_suspended = False
     task_client = httpx.Client(timeout=3.0, trust_env=False)
     active_task: str | None = None
     replace_next = False
@@ -380,7 +388,7 @@ def main() -> int:
         # for every quiet wake scan. Periodic heartbeat handles daemon restarts.
         if event_key != last_hud_event or now - last_hud_event_time >= 15:
             _post_event(daemon_url, hud_st, transcript=transcript, message=message, audio_available=available,
-                        playback_id=playback_id)
+                        playback_id=playback_id, client=None if control_suspended else privacy_client)
             last_hud_event, last_hud_event_time = event_key, now
 
     set_state(VoiceState.INITIALIZING, message="Initializing voice subsystem...")
@@ -544,7 +552,10 @@ def main() -> int:
             if replace_next and time.monotonic() > replace_until:
                 replace_next = False
             prefs = load_voice_prefs()
-            diag["selected_speaker"] = str(prefs.get("selected_speaker", "")) or "default"
+            # TTS uses the configured sink, or lets PipeWire choose its live
+            # default. Enumerating playback sinks here neither controls TTS
+            # routing nor protects capture, and delays PTT/task-result polling.
+            diag["selected_speaker"] = str(prefs.get("selected_speaker", "")).strip() or "default"
 
             if not prefs.get("enabled", True):
                 active_task = None
@@ -552,6 +563,9 @@ def main() -> int:
                 close_stream()
                 if diag["state"] != VoiceState.DISABLED.value:
                     set_state(VoiceState.DISABLED, message="Voice assistant disabled in Settings.")
+                if not control_suspended:
+                    privacy_client.close()
+                    control_suspended = True
                 time.sleep(2.0)
                 continue
 
@@ -561,13 +575,22 @@ def main() -> int:
                 close_stream()
                 if diag["state"] != VoiceState.DISABLED.value:
                     set_state(VoiceState.DISABLED, message="Waiting for an active unlocked desktop session.")
+                if not control_suspended:
+                    privacy_client.close()
+                    control_suspended = True
                 time.sleep(1)
                 continue
+
+            if control_suspended:
+                # The previous desktop/control context ended. A resumed
+                # local session starts with a new HTTP connection pool.
+                privacy_client = httpx.Client(timeout=1.0, trust_env=False)
+                control_suspended = False
 
             # Refresh PipeWire & Vision Core readiness without blind sleep loops
             caps = probe_audio()
             pw_ok = pipewire_socket_available() or caps.can_record
-            daemon_ok = _daemon_reachable(daemon_url)
+            daemon_ok = _daemon_reachable(daemon_url, privacy_client)
             diag["pipewire_ok"] = pw_ok
             diag["daemon_ok"] = daemon_ok
             try:
@@ -632,9 +655,6 @@ def main() -> int:
             elif not mic_target:
                 diag["mic_kind"] = "none"
             diag["selected_mic"] = mic_target or "default"
-            best_spk = select_best_speaker(str(prefs.get("selected_speaker", "")), prefer_headset=auto_switch)
-            if best_spk:
-                diag["selected_speaker"] = best_spk
             mic_ok, mic_muted, source_status = get_source_state(mic_target) if mic_target else (False, False, "No physical microphone selected.")
             diag["mic_muted"] = mic_muted
             if not mic_ok:
@@ -961,9 +981,11 @@ def main() -> int:
         except Exception as exc:
             _log(f"Speech recognition cleanup failed: {type(exc).__name__}")
         tts.interrupt()
-        privacy_client.close()
-        task_client.close()
-        set_state(VoiceState.DISABLED)
+        try:
+            set_state(VoiceState.DISABLED)
+        finally:
+            privacy_client.close()
+            task_client.close()
         try:
             lock_fh.close()
         except Exception:
