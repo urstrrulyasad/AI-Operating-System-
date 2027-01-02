@@ -107,16 +107,25 @@ class ConnectionManager:
         return bool(self._clients)
 
     async def broadcast(self, event: dict[str, Any], *, session_id: str | None = None) -> None:
-        dead: list[WebSocket] = []
-        for ws, owner in list(self._clients.items()):
-            if session_id is not None and owner != session_id:
-                continue
+        async def send(ws: WebSocket) -> None:
             try:
-                await ws.send_json(event)
+                # Local HUD delivery must never hold the agent's task slot
+                # indefinitely. Stay below the inference progress deadline.
+                async with asyncio.timeout(0.1):
+                    await ws.send_json(event)
             except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self._clients.pop(ws, None)
+                self.disconnect(ws)
+                # Let a stalled HUD reconnect and request the mirrored state.
+                # Closing the socket itself must not block task execution either.
+                try:
+                    async with asyncio.timeout(0.025):
+                        await ws.close(code=1013)
+                except Exception:
+                    pass
+
+        targets = [ws for ws, owner in list(self._clients.items())
+                   if session_id is None or owner == session_id]
+        await asyncio.gather(*(send(ws) for ws in targets))
 
 
 def _allowed_origins(cfg: VisionConfig) -> set[str]:

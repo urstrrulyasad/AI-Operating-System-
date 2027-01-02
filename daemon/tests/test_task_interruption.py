@@ -103,3 +103,54 @@ def test_word_fsd_rejects_dtd_in_utf16(tmp_path):
         f.writestr("word/document.xml", payload.encode("utf-16"))
     result = _file_read({"path": str(p)}, None)
     assert not result["ok"]
+
+
+def test_stalled_hud_does_not_block_cancellation_or_replacement(tmp_path):
+    from unittest.mock import AsyncMock
+    from vision_daemon.main import ConnectionManager
+
+    async def run():
+        app = _make_app(tmp_path, [])
+        agent = app.state.agent
+        manager = ConnectionManager()
+        slow, healthy, unrelated = AsyncMock(), AsyncMock(), AsyncMock()
+        await manager.connect(slow, "default")
+        await manager.connect(healthy, "default")
+        await manager.connect(unrelated, "other")
+        started = asyncio.Event()
+        stalled = asyncio.Event()
+
+        async def slow_send(event):
+            if event["type"] == "reply":
+                stalled.set()
+                await asyncio.Event().wait()
+
+        slow.send_json.side_effect = slow_send
+
+        async def emit(event):
+            await manager.broadcast(event, session_id=event["session_id"])
+
+        agent.emit = emit
+
+        async def complete(messages):
+            if not started.is_set():
+                started.set()
+                await asyncio.Event().wait()
+            return LLMResponse({"type": "reply", "text": "Replacement complete."}, "{}")
+
+        agent.llm.complete = complete
+        old = asyncio.create_task(agent.handle_prompt("explain a difficult topic"))
+        await asyncio.wait_for(started.wait(), 1)
+        agent.cancel()
+        await asyncio.wait_for(stalled.wait(), 1)
+        replacement = asyncio.create_task(agent.handle_prompt("describe another topic"))
+        old_result, new_result = await asyncio.wait_for(asyncio.gather(old, replacement), 1)
+        assert old_result["task_status"] == "cancelled"
+        assert new_result["reply"] == "Replacement complete."
+        slow.close.assert_awaited_once_with(code=1013)
+        unrelated.send_json.assert_not_awaited()
+        replies = [call.args[0]["text"] for call in healthy.send_json.await_args_list
+                   if call.args[0]["type"] == "reply"]
+        assert replies == ["Task stopped.", "Replacement complete."]
+
+    asyncio.run(run())
