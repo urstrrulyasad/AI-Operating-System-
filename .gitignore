@@ -3,6 +3,7 @@ dist/
 *.iso
 *.iso.sha256
 *.iso.part-*
+.vision-downloads/
 .cache/
 reports/
 

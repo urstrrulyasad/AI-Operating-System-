@@ -120,7 +120,18 @@ def _system_brightness(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
 
 def _network_status(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     addrs: dict[str, list[str]] = {}
-    for iface, items in psutil.net_if_addrs().items():
+    try:
+        interfaces = psutil.net_if_addrs()
+    except (PermissionError, psutil.AccessDenied):
+        # A restricted session has unknown connectivity, not zero interfaces.
+        # Do not try another enumerator after an explicit access denial.
+        return {
+            "ok": True,
+            "status": "restricted",
+            "interfaces": None,
+            "warning": "Network status is unavailable. This session cannot read network interfaces.",
+        }
+    for iface, items in interfaces.items():
         ips = [i.address for i in items if i.family.name in {"AF_INET", "AF_INET6"}]
         if ips:
             addrs[iface] = ips

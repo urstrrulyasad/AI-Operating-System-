@@ -1,72 +1,75 @@
-# Reconstructs split Vision OS ISO parts with strict per-part & full-ISO SHA-256 verification.
-# Never silently overwrites an existing ISO.
+# Rebuild a Vision OS ISO without running release files or overwriting existing data.
 param(
     [string]$PartsDir = '.',
     [string]$OutputIso = ''
 )
 
 $ErrorActionPreference = 'Stop'
+$PartsDir = (Get-Item -LiteralPath $PartsDir).FullName
 $ManifestPath = Join-Path $PartsDir 'ISO_PARTS_MANIFEST.txt'
 $SumsPath = Join-Path $PartsDir 'PART_SHA256SUMS'
 
-if (-not (Test-Path $ManifestPath) -or -not (Test-Path $SumsPath)) {
-    Write-Error "Missing ISO_PARTS_MANIFEST.txt or PART_SHA256SUMS in $PartsDir"
-    exit 1
-}
-
-$Lines = Get-Content $ManifestPath
-$IsoName = ($Lines | Where-Object { $_ -like '# FULL_ISO_NAME=*' } | Select-Object -First 1) -replace '^# FULL_ISO_NAME=', ''
-$ExpectedFull = (($Lines | Where-Object { $_ -like '# FULL_ISO_SHA256=*' } | Select-Object -First 1) -replace '^# FULL_ISO_SHA256=', '').ToLower()
-$Parts = $Lines | Where-Object { $_ -and -not $_.StartsWith('#') }
-
-if (-not $OutputIso) {
-    $OutputIso = Join-Path (Get-Location) $IsoName
-}
-if (Test-Path $OutputIso) {
-    Write-Error "Output file already exists (refusing to overwrite): $OutputIso"
-    exit 1
-}
-
-Write-Host "[reconstruct] Verifying individual part checksums..." -ForegroundColor Cyan
-$ExpectedMap = @{}
-foreach ($row in (Get-Content $SumsPath)) {
-    if ($row -match '^([0-9a-fA-F]{64})\s+(.+)$') {
-        $ExpectedMap[$Matches[2].Trim()] = $Matches[1].ToLower()
+function Assert-RegularFile([string]$Path) {
+    $Item = Get-Item -LiteralPath $Path -Force
+    if ($Item.PSIsContainer -or ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $Item.Length -eq 0) {
+        throw "Missing or invalid file: $Path"
     }
 }
 
-foreach ($part in $Parts) {
-    $pPath = Join-Path $PartsDir $part
-    if (-not (Test-Path $pPath)) {
-        Write-Error "Missing ISO part: $pPath"
-        exit 1
-    }
-    $actual = (Get-FileHash -Algorithm SHA256 $pPath).Hash.ToLower()
-    if ($actual -ne $ExpectedMap[$part]) {
-        Write-Error "SHA-256 mismatch for ${part}: expected=$($ExpectedMap[$part]) actual=$actual"
-        exit 1
-    }
-    Write-Host "  [OK] $part" -ForegroundColor Green
+foreach ($File in @($ManifestPath, $SumsPath)) {
+    Assert-RegularFile $File
+    if ((Get-Item -LiteralPath $File).Length -gt 262144) { throw 'Oversized release metadata' }
+}
+$Lines = @(Get-Content -LiteralPath $ManifestPath)
+$Sums = @(Get-Content -LiteralPath $SumsPath)
+if ($Sums.Count -lt 1 -or $Sums.Count -gt 999 -or $Lines.Count -ne ($Sums.Count + 2)) {
+    throw 'Incomplete release part list'
+}
+if ($Lines[0] -cnotmatch '^# FULL_ISO_NAME=([a-zA-Z0-9][a-zA-Z0-9._-]*\.iso)$') {
+    throw 'Invalid ISO name'
+}
+$IsoName = $Matches[1]
+if ($Lines[1] -cnotmatch '^# FULL_ISO_SHA256=([a-f0-9]{64})$') {
+    throw 'Invalid ISO checksum'
+}
+$ExpectedFull = $Matches[1]
+
+if (-not $OutputIso) { $OutputIso = $IsoName }
+$OutputIso = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputIso)
+if (Test-Path -LiteralPath $OutputIso) {
+    throw "Output already exists (refusing to overwrite): $OutputIso"
 }
 
-$TmpOut = "$OutputIso.assembling"
-Write-Host "[reconstruct] Combining $($Parts.Count) parts -> $OutputIso ..." -ForegroundColor Cyan
-$outStream = [System.IO.File]::Create($TmpOut)
+$Parts = @()
+for ($i = 0; $i -lt $Sums.Count; $i++) {
+    $Part = '{0}.part-{1:D3}' -f $IsoName, ($i + 1)
+    if ($Lines[$i + 2] -cne $Part -or $Sums[$i] -cnotmatch '^([a-f0-9]{64})  (.+)$') {
+        throw "Invalid part list at $Part"
+    }
+    if ($Matches[2] -cne $Part) { throw "Mismatched checksum row for $Part" }
+    $Expected = $Matches[1]
+    $Path = Join-Path $PartsDir $Part
+    Assert-RegularFile $Path
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash -ne $Expected) {
+        throw "Checksum mismatch: $Part"
+    }
+    Write-Host "[reconstruct] Verified $Part"
+    $Parts += $Path
+}
+
+$TmpOut = "$OutputIso.assembling.$([Guid]::NewGuid().ToString('N'))"
+$OutStream = [IO.File]::Open($TmpOut, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
 try {
-    foreach ($part in $Parts) {
-        $inStream = [System.IO.File]::OpenRead((Join-Path $PartsDir $part))
-        try { $inStream.CopyTo($outStream) } finally { $inStream.Dispose() }
-    }
+    try {
+        foreach ($PartPath in $Parts) {
+            $InStream = [IO.File]::OpenRead($PartPath)
+            try { $InStream.CopyTo($OutStream) } finally { $InStream.Dispose() }
+        }
+    } finally { $OutStream.Dispose() }
+    $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $TmpOut).Hash.ToLowerInvariant()
+    if ($Actual -cne $ExpectedFull) { throw 'Final ISO SHA-256 mismatch' }
+    [IO.File]::Move($TmpOut, $OutputIso)
 } finally {
-    $outStream.Dispose()
+    if (Test-Path -LiteralPath $TmpOut) { Remove-Item -LiteralPath $TmpOut -Force }
 }
-
-$FullActual = (Get-FileHash -Algorithm SHA256 $TmpOut).Hash.ToLower()
-if ($FullActual -ne $ExpectedFull) {
-    Remove-Item -Force $TmpOut
-    Write-Error "Final ISO SHA-256 mismatch! expected=$ExpectedFull actual=$FullActual"
-    exit 1
-}
-
-Move-Item $TmpOut $OutputIso
-Write-Host "[reconstruct] SUCCESS -> $OutputIso (sha256=$FullActual)" -ForegroundColor Green
+Write-Host "[reconstruct] SUCCESS -> $OutputIso (sha256=$Actual)" -ForegroundColor Green
