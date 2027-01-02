@@ -104,7 +104,7 @@ def test_new_ptt_discards_old_wake_turn(tmp_path, monkeypatch, preempt_at):
             index = len(captures)
             captures.append(0)
             frames = iter([TONE] * 4 + [QUIET] * 6)
-            def read_frame():
+            def read_frame(**_kwargs):
                 captures[index] += 1
                 if ((preempt_at == "followup_capture" and index == 1)
                         or (preempt_at == "ptt_repeat_capture" and index == 0)) and captures[index] == 1:

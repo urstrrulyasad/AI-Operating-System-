@@ -42,7 +42,7 @@ class LaptopVoiceTests(unittest.TestCase):
         stream = object.__new__(PCMStream)
         overloaded = struct.pack("<1600h", *([30000, -30000] * 800))
         frames = iter([overloaded] * 10)
-        stream.read_frame = lambda: next(frames)
+        stream.read_frame = lambda **_kwargs: next(frames)
         raw = stream.utterance(3, .0015)
         self.assertEqual(len(raw), 32000)
         self.assertTrue(pcm_quality(raw).overloaded)

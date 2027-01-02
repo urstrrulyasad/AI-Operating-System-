@@ -35,7 +35,7 @@ class VoiceStreamTests(unittest.TestCase):
         followup = struct.pack("<1600h", *(int(600 * math.sin(2 * math.pi * 1000 * i / 16000)) for i in range(1600)))
         frames = iter([silence]*3 + [speech]*45 + [silence]*6 + [followup]*10 + [silence]*6)
         stream = object.__new__(PCMStream)
-        stream.read_frame = lambda: next(frames)
+        stream.read_frame = lambda **_kwargs: next(frames)
         first = stream.utterance(3, .0015)
         self.assertEqual(len(first), (3+45+6)*3200)
         second = stream.utterance(6, .0015)
@@ -43,7 +43,7 @@ class VoiceStreamTests(unittest.TestCase):
 
     def test_silence_not_command(self):
         stream = object.__new__(PCMStream)
-        stream.read_frame = lambda: b"\0"*3200
+        stream.read_frame = lambda **_kwargs: b"\0"*3200
         self.assertEqual(stream.utterance(.3, .0015), b"")
 
     def test_wake_preserves_command_case_and_punctuation(self):
