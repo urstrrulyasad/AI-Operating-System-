@@ -142,6 +142,12 @@ def _ptt_trigger_paths() -> list[Path]:
     return [Path(runtime) / "vision-ptt.trigger"] if runtime else []
 
 
+def _ptt_pending() -> bool:
+    # Observe without consuming. The next loop must validate session, device
+    # and privacy again before opening an explicitly triggered capture.
+    return any(path.is_file() for path in _ptt_trigger_paths())
+
+
 def _load_voice_cfg() -> tuple[dict, str]:
     path = Path(os.environ.get("VISION_CONFIG_PATH", str(DEFAULT_CONFIG)))
     if not path.is_file():
@@ -396,7 +402,7 @@ def main() -> int:
         # recheck permissions and device state before opening the microphone.
         def cancelled() -> bool:
             nonlocal next_check
-            if stop_requested or any(p.is_file() for p in _ptt_trigger_paths()):
+            if stop_requested or _ptt_pending():
                 return True
             now = time.monotonic()
             if now >= next_check:
@@ -429,9 +435,10 @@ def main() -> int:
             last_privacy_check = time.monotonic()
         return stop_requested or privacy_paused
 
-    def capture_pcm(seconds: float, target: str | None, threshold: float, *, wake_scan: bool = False) -> bytes:
+    def capture_pcm(seconds: float, target: str | None, threshold: float, *,
+                    wake_scan: bool = False, preempt_for_ptt: bool = True) -> bytes:
         nonlocal stream
-        if paused():
+        if paused() or (preempt_for_ptt and _ptt_pending()):
             close_stream()
             return b""
         if stream is None or stream.closed or stream.target != target:
@@ -441,7 +448,7 @@ def main() -> int:
         def cancelled() -> bool:
             # Do not delay PTT until a long idle scan finishes, and never turn
             # its preceding ambient audio into an authorized command.
-            return paused() or (wake_scan and any(p.is_file() for p in _ptt_trigger_paths()))
+            return paused() or (preempt_for_ptt and _ptt_pending())
 
         diag["noise_floor_rms"] = round(noise_floor.floor, 5)
         diag["acoustic_env"] = noise_floor.environment
@@ -451,13 +458,14 @@ def main() -> int:
         raw = stream.utterance(seconds, threshold, cancelled=cancelled, idle_ready=probe,
                                continue_threshold=noise_floor.continue_threshold(threshold) if wake_scan else threshold * 0.85,
                                ambient_observer=noise_floor.update if wake_scan else None)
-        if paused():
+        if paused() or (preempt_for_ptt and _ptt_pending()):
             close_stream()
             return b""
         return raw
 
-    def capture(seconds: float, target: str | None, threshold: float):
-        return prepare_pcm_clip(capture_pcm(seconds, target, threshold), sample_rate)
+    def capture(seconds: float, target: str | None, threshold: float, *, preempt_for_ptt: bool = True):
+        return prepare_pcm_clip(capture_pcm(seconds, target, threshold,
+                                            preempt_for_ptt=preempt_for_ptt), sample_rate)
 
     def wake_candidate(raw: bytes, prefs: dict) -> bool:
         mode = str(prefs.get("wake_mode", "compatibility"))
@@ -685,7 +693,7 @@ def main() -> int:
                     tts.interrupt()
                     close_stream()
                     set_state(VoiceState.LISTENING_FOR_COMMAND, message="Push-to-talk listening...")
-                    wav, raw_pcm = capture(6.0, mic_target, max(0.0005, user_sens * 0.6))
+                    wav, raw_pcm = capture(6.0, mic_target, max(0.0005, user_sens * 0.6), preempt_for_ptt=False)
                 else:
                     wake_candidate(b"", prefs)  # initialize/reconfigure only, no recognition
                     if diag["state"] != VoiceState.LISTENING_FOR_WAKE_WORD.value:
@@ -738,13 +746,16 @@ def main() -> int:
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                     continue
 
-                if not is_ptt and any(p.is_file() for p in _ptt_trigger_paths()):
+                if not is_ptt and _ptt_pending():
                     # The PTT trigger arrived during wake capture; never reinterpret
                     # previously captured background audio as an authorized command.
                     wav.unlink(missing_ok=True)
                     continue
                 transcript, stt_ms = recognize(wav, raw_pcm, hotwords=None if is_ptt else "Hey Vision")
 
+                if not is_ptt and _ptt_pending():
+                    close_stream()
+                    continue
                 if not transcript:
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                     continue
@@ -787,6 +798,11 @@ def main() -> int:
                         set_state(VoiceState.LISTENING_FOR_COMMAND, message="Listening for command...")
                         # First preserve any command spoken immediately after the wake phrase.
                         follow, follow_pcm = capture(0.7, mic_target, max(0.0005, user_sens * 0.6))
+                        if _ptt_pending():
+                            if follow:
+                                follow.unlink(missing_ok=True)
+                            close_stream()
+                            continue
                         current_prefs = load_voice_prefs()
                         current_ok, current_muted, _ = get_source_state(mic_target)
                         current_auto = bool(current_prefs.get("auto_switch_mic", True))
@@ -806,12 +822,19 @@ def main() -> int:
                         if not follow:
                             set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                             continue
+                        if _ptt_pending():
+                            follow.unlink(missing_ok=True)
+                            close_stream()
+                            continue
                         command, stt_ms = recognize(follow, follow_pcm, hotwords=None)
                         _log(f"follow-up ({stt_ms}ms)")
                         if not command:
                             set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                             continue
 
+                if not is_ptt and _ptt_pending():
+                    close_stream()
+                    continue
                 diag["last_transcript"] = redact_log_text(command)
                 # Do not execute audio captured before a mute/device switch.
                 current_prefs = load_voice_prefs()
@@ -844,7 +867,8 @@ def main() -> int:
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                     continue
 
-                if paused(force=True):
+                if paused(force=True) or (not is_ptt and _ptt_pending()):
+                    close_stream()
                     continue
 
                 stop, new_command = parse_interruption(command)
