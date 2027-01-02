@@ -38,6 +38,7 @@ from .tools import ToolContext, ToolRegistry
 from .tools.system import collect_system_stats
 
 EventEmitter = Callable[[dict[str, Any]], Awaitable[None]]
+_GUI_INPUT_TOOLS = frozenset({"gui_click_element", "gui_type", "gui_hotkey"})
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
@@ -271,6 +272,7 @@ class VisionAgent:
             last_timing: dict[str, float] | None = None
             task_failed = False
             task_pending = False
+            task_unverified = False
             ctx = ToolContext(config=self.config, memory=self.memory, integrity=self.integrity)
             workflow_id = uuid.uuid4().hex[:10]
             prompt_t0 = time.monotonic()
@@ -475,7 +477,23 @@ class VisionAgent:
                 env_type = env.get("type")
 
                 if env_type == "reply":
-                    final_reply = str(env.get("text", "")).strip() or "Done."
+                    # Desktop input acknowledgements prove only that a click,
+                    # keystroke or text dispatch succeeded. Even a subsequent
+                    # generic screen inspection is not a typed verification of
+                    # the user's requested outcome (e.g. an IDE project build).
+                    # Do not let the model convert these into verified success.
+                    gui_inputs = [i for i, step in enumerate(steps)
+                                  if step.get("status") == "ok" and step.get("tool") in _GUI_INPUT_TOOLS]
+                    if gui_inputs:
+                        inspected = any(step.get("tool") == "gui_inspect" and step.get("status") == "ok"
+                                        for step in steps[gui_inputs[-1] + 1:])
+                        task_unverified = True
+                        final_reply = (
+                            "Desktop input was sent and the screen was inspected afterward. "
+                            if inspected else "Desktop input was sent. "
+                        ) + "The requested result is not independently verified. Check the active application."
+                    else:
+                        final_reply = str(env.get("text", "")).strip() or "Done."
                     break
 
                 if env_type != "tool_call":
@@ -525,7 +543,16 @@ class VisionAgent:
 
                 if not isinstance(tool_args, dict):
                     continue
-                loop_verdict = loop_guard.check_call(tool_name, tool_args, session_id=session_id)
+                # An identical screen read is useful after an acknowledged
+                # GUI input may have changed the state. Distinguish these reads for
+                # duplicate detection; keep the same per-tool, overall and
+                # ping-pong budgets and never modify the actual tool arguments.
+                guard_args = tool_args
+                if tool_name == "gui_inspect":
+                    gui_epoch = sum(step.get("status") == "ok" and step.get("tool") in _GUI_INPUT_TOOLS
+                                    for step in steps)
+                    guard_args = {**tool_args, "_observation_epoch": gui_epoch}
+                loop_verdict = loop_guard.check_call(tool_name, guard_args, session_id=session_id)
                 if loop_verdict.blocked:
                     task_failed = True
                     final_reply = loop_verdict.reason
@@ -791,7 +818,7 @@ class VisionAgent:
                     if reason:
                         final_reply = str(reason)
             task_status = ("failed" if task_failed else "pending" if task_pending else
-                           "completed" if steps else "answered")
+                           "unverified" if task_unverified else "completed" if steps else "answered")
             if task_failed and any(step.get("status") == "ok" for step in steps):
                 task_status = "partial"
                 final_reply = "Task partially completed. " + final_reply
@@ -799,6 +826,7 @@ class VisionAgent:
             if self._cancel_event.is_set():
                 task_failed = True
                 task_pending = False
+                task_unverified = False
                 completed = any(step.get("status") in {"ok", "pending"} for step in steps)
                 task_status = "cancelled"
                 last_timing = None
@@ -822,7 +850,7 @@ class VisionAgent:
             await emit(reply_event)
             await emit({"type": "state", "state": "idle"})
             result_payload: dict[str, Any] = {
-                "ok": not task_failed and not task_pending,
+                "ok": not task_failed and not task_pending and not task_unverified,
                 "reply": final_reply,
                 "tokens_per_sec": last_tps,
                 "inference_timing": last_timing,
