@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fetch a public Vision OS release without executing files from the release."""
 import argparse
+import base64
 import hashlib
 import io
 from http.client import HTTPException
@@ -180,7 +181,7 @@ def download(directory, size, expected, parts):
     print(f"Verified {output} (SHA-256: {expected}). You can now remove the .vision-downloads cache.")
 
 
-def verify_local(path, expected):
+def check_local_digest(path, expected):
     """Read a retained image only; never fetch a new rolling release or write media."""
     if path.is_symlink() or not path.is_file():
         raise ValueError("Select a retained regular ISO file, not a device or link")
@@ -200,8 +201,73 @@ def verify_local(path, expected):
             raise ValueError("Retained ISO changed during verification")
     if digest.hexdigest() != expected:
         raise ValueError("Retained ISO SHA-256 mismatch")
+
+
+def verify_local(path, expected):
+    check_local_digest(path, expected)
     print(f"Verified retained ISO {path} (SHA-256: {expected}).")
     print("Checksums detect corruption, not publisher identity. No signature verification.")
+
+
+def read_bounded_file(path, limit):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Select a regular file, not a device or link: " + str(path))
+    with path.open("rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+            raise ValueError("Invalid verification file size or type")
+        data = source.read(limit + 1)
+        final = os.fstat(source.fileno())
+        if len(data) != info.st_size or final.st_size != info.st_size or final.st_mtime_ns != info.st_mtime_ns:
+            raise ValueError("Verification file changed during read")
+    return data
+
+
+def parse_recovery_record(record):
+    """Exact signed bytes; no normalization, flexible fields or alternate products."""
+    match = re.fullmatch(
+        rb"Vision OS ISO checksum v1\ncommit=([0-9a-f]{40})\nsha256=([0-9a-f]{64})  "
+        rb"vision-os-amd64\.iso\n", record
+    )
+    if not match:
+        raise ValueError("Invalid Vision OS ISO checksum v1 record")
+    return tuple(field.decode("ascii") for field in match.groups())
+
+
+def verify_recovery_signature(record, signature, public_key):
+    # Import only in signed mode: the ordinary downloader stays stdlib-only.
+    try:
+        from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError as exc:
+        raise ValueError("Signed verification requires cryptography>=43.0.0; unsigned verification is not a substitute") from exc
+    try:
+        key = load_pem_public_key(public_key)
+        if not isinstance(key, Ed25519PublicKey):
+            raise ValueError("Expected an independently trusted Ed25519 public key PEM")
+        key.verify(signature, record)
+    except InvalidSignature as exc:
+        raise ValueError("Invalid recovery record signature") from exc
+    except UnsupportedAlgorithm as exc:
+        raise ValueError("Unsupported recovery key algorithm") from exc
+
+
+def verify_signed_local(path, record_path, signature_path, key_path, expected_commit):
+    if not re.fullmatch(r"[0-9a-f]{40}", expected_commit):
+        raise ValueError("Expected a full lowercase 40-character Git commit")
+    record = read_bounded_file(record_path, 256)
+    commit, digest = parse_recovery_record(record)
+    if commit != expected_commit:
+        raise ValueError("Recovery record commit differs from the expected commit")
+    encoded_signature = read_bounded_file(signature_path, 128)
+    signature = base64.b64decode(encoded_signature.removesuffix(b"\n"), validate=True)
+    if len(signature) != 64 or encoded_signature != base64.b64encode(signature) + b"\n":
+        raise ValueError("Expected a canonical Base64 Ed25519 signature followed by LF")
+    verify_recovery_signature(record, signature, read_bounded_file(key_path, 1024))
+    check_local_digest(path, digest)
+    print(f"Verified retained ISO {path} (commit: {commit}, SHA-256: {digest}).")
+    print("Ed25519 signature verified against the provided trusted public key. No installation or rollback performed.")
 
 
 def main():
@@ -211,8 +277,21 @@ def main():
     parser.add_argument("--check", action="store_true", help="Verify release metadata only; do not download the ISO")
     parser.add_argument("--expected-sha256", help="Pin a previously recorded full ISO SHA-256 digest")
     parser.add_argument("--verify-local", type=Path, help="Verify a retained ISO offline against --expected-sha256; no downloads or writes")
+    parser.add_argument("--verify-signed-local", type=Path, help="Verify a retained ISO offline using an independently trusted public key")
+    parser.add_argument("--checksum-record", type=Path, help="Versioned signed ISO checksum record")
+    parser.add_argument("--signature", type=Path, help="Detached Ed25519 signature in Base64")
+    parser.add_argument("--trusted-public-key", type=Path, help="Independently trusted Ed25519 public key PEM")
+    parser.add_argument("--expected-commit", help="Independently recorded full lowercase Git commit")
     args = parser.parse_args()
     try:
+        signed_inputs = (args.checksum_record, args.signature, args.trusted_public_key, args.expected_commit)
+        if args.verify_signed_local is not None:
+            if any(value is None for value in signed_inputs) or args.verify_local is not None or args.check or args.expected_sha256 is not None:
+                raise ValueError("Signed verification requires --checksum-record, --signature, --trusted-public-key and --expected-commit; do not combine with unsigned verification")
+            verify_signed_local(args.verify_signed_local, *signed_inputs)
+            return 0
+        if any(value is not None for value in signed_inputs):
+            raise ValueError("Signed verification arguments require --verify-signed-local")
         pinned = args.expected_sha256
         if pinned is not None:
             if not re.fullmatch(r"[0-9a-fA-F]{64}", pinned):
