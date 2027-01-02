@@ -255,6 +255,9 @@ def _compute_readiness(state: VoiceState, pw_ok: bool, daemon_ok: bool, stt_ok: 
     return "green"
 
 
+VOICE_TASK_STATUS_TIMEOUT = 0.1
+
+
 def _idle_task_probe(client: httpx.Client, url: str):
     """End only a quiet scan early. Never authorize playback from a probe:
     the main loop rechecks privacy, device, PTT and current task status first.
@@ -266,7 +269,7 @@ def _idle_task_probe(client: httpx.Client, url: str):
         if time.monotonic() < next_check:
             return False
         try:
-            status = client.get(url, timeout=0.1)
+            status = client.get(url, timeout=VOICE_TASK_STATUS_TIMEOUT)
         except httpx.HTTPError:
             # Leave retries to the regular loop on an unhealthy connection.
             next_check = float("inf")
@@ -684,7 +687,11 @@ def main() -> int:
             # physical microphone available for a new wake word or PTT.
             if active_task and not is_ptt:
                 try:
-                    status = task_client.get(f"{daemon_url}/api/voice/tasks/{active_task}")
+                    # The endpoint reports a snapshot, not a wait for inference.
+                    # Bound the ordinary read as tightly as the quiet-scan
+                    # probe so a stalled response does not block a new PTT.
+                    status = task_client.get(f"{daemon_url}/api/voice/tasks/{active_task}",
+                                             timeout=VOICE_TASK_STATUS_TIMEOUT)
                     if status.status_code in (404, 423):
                         active_task = None
                         replace_next = False
