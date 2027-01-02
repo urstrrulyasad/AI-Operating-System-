@@ -42,7 +42,7 @@ from .audio_io import (
 )
 from .keyword_spotter import WakeFilter, SEALED_MODELS
 from .prefs import load_voice_prefs, redact_log_text, save_voice_prefs, write_voice_status
-from .stt import discover_stt_backend
+from .stt_worker import InterruptibleSTT
 from .task_commands import parse_interruption, submission_result, finished_task_result, cancel_acknowledged
 from .tts import PiperTTS
 from .wake import (
@@ -296,7 +296,7 @@ def main() -> int:
 
     wake_word = str(cfg.get("wake_word", "hey vision"))
     sample_rate = int(cfg.get("sample_rate", 16000))
-    stt = discover_stt_backend(cfg.get("stt_model", "/usr/share/vision/voice/ggml-tiny.en.bin"))
+    stt = InterruptibleSTT(cfg.get("stt_model", "/usr/share/vision/voice/ggml-tiny.en.bin"))
     tts = PiperTTS(
         cfg.get("tts_voice", "/usr/share/vision/voice/en_GB-alan-medium.onnx"),
         fallback_bin=cfg.get("tts_fallback", "espeak-ng"),
@@ -323,7 +323,7 @@ def main() -> int:
         "readiness": "amber",
         "pipewire_ok": False,
         "daemon_ok": False,
-        "whisper_ok": stt.available(),
+        "whisper_ok": False,
         "stt_engine": getattr(stt, "backend_id", "whisper.cpp"),
         "kokoro_ok": tts.kokoro.available(),
         "piper_ok": bool(tts.piper_bin and tts.voice_model.is_file()),
@@ -483,7 +483,7 @@ def main() -> int:
             diag["last_stt_ms"] = None
         return matched
 
-    def recognize(wav: Path, raw_pcm: bytes, *, hotwords: str | None = "Hey Vision") -> tuple[str, int]:
+    def recognize(wav: Path, raw_pcm: bytes, *, hotwords: str | None = "Hey Vision", preempt_for_ptt: bool = True) -> tuple[str, int]:
         """Auto-recover from DC bias & overloaded 100%-gain laptop mics without trapping voice."""
         nonlocal last_gain_drop_at
         raw_quality = pcm_quality(raw_pcm)
@@ -515,11 +515,13 @@ def main() -> int:
             started = time.monotonic()
             diag["whisper_runs"] += 1
             try:
-                # OpenJarvis hotwords pattern: bias STT toward the wake phrase ONLY after
-                # VAD has confirmed speech, and NEVER on stage-2 follow-up commands.
-                transcript = strip_whisper_noise(stt.transcribe(wav, hotwords=hotwords))
-            except TypeError:
-                transcript = strip_whisper_noise(stt.transcribe(wav))
+                # A new PTT or privacy pause supersedes this entire recognition
+                # turn. Do not publish partial text or reuse abandoned audio.
+                transcript = strip_whisper_noise(stt.transcribe(
+                    wav, hotwords=hotwords,
+                    cancelled=lambda: paused() or (preempt_for_ptt and _ptt_pending()),
+                ))
+                diag["stt_engine"] = stt.backend_id
             except Exception:
                 diag["last_stt_outcome"] = "Speech recognition failed"
                 raise
@@ -531,6 +533,13 @@ def main() -> int:
             wav.unlink(missing_ok=True)
 
     try:
+        # Warm the local model in parallel with normal voice readiness checks;
+        # no audio is passed until a validated capture reaches recognize().
+        if stt.available():
+            try:
+                stt.prewarm()
+            except Exception as exc:
+                _log(f"Speech recognition prewarm failed: {type(exc).__name__}")
         while not stop_requested:
             if replace_next and time.monotonic() > replace_until:
                 replace_next = False
@@ -561,7 +570,21 @@ def main() -> int:
             daemon_ok = _daemon_reachable(daemon_url)
             diag["pipewire_ok"] = pw_ok
             diag["daemon_ok"] = daemon_ok
-            diag["whisper_ok"] = stt.available()
+            try:
+                diag["whisper_ok"] = bool(stt.ready())
+            except Exception:
+                diag["whisper_ok"] = False
+                close_stream()
+                diag["last_error"] = "Local recognition model failed to load."
+                set_state(VoiceState.RECOVERING, message=str(diag["last_error"]))
+                time.sleep(backoff_sec)
+                backoff_sec = min(15.0, backoff_sec * 1.5)
+                continue
+            if daemon_ok and stt.available() and not diag["whisper_ok"]:
+                close_stream()
+                set_state(VoiceState.INITIALIZING, message="Loading local recognition model...")
+                time.sleep(0.1)
+                continue
             if not daemon_ok or not diag["whisper_ok"]:
                 close_stream()
                 diag["last_error"] = "Vision Core unavailable or speech recognition model missing."
@@ -751,7 +774,7 @@ def main() -> int:
                     # previously captured background audio as an authorized command.
                     wav.unlink(missing_ok=True)
                     continue
-                transcript, stt_ms = recognize(wav, raw_pcm, hotwords=None if is_ptt else "Hey Vision")
+                transcript, stt_ms = recognize(wav, raw_pcm, hotwords=None if is_ptt else "Hey Vision", preempt_for_ptt=not is_ptt)
 
                 if not is_ptt and _ptt_pending():
                     close_stream()
@@ -933,6 +956,10 @@ def main() -> int:
                 backoff_sec = min(15.0, backoff_sec * 1.5)
     finally:
         close_stream()
+        try:
+            stt.close()
+        except Exception as exc:
+            _log(f"Speech recognition cleanup failed: {type(exc).__name__}")
         tts.interrupt()
         privacy_client.close()
         task_client.close()
