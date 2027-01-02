@@ -266,6 +266,8 @@ def summarize_fast_result(tool_name: str, args: dict[str, Any], result: dict[str
     if tool_name == "system_brightness":
         return f"Brightness set to {args.get('level')}%."
     if tool_name == "network_status":
+        if result.get("status") == "restricted":
+            return str(result.get("warning") or "Network status is unavailable.")
         interfaces = result.get("interfaces") or {}
         details = [f"{name}: {', '.join(addresses)}" for name, addresses in interfaces.items() if name != "lo"]
         return "Network interfaces: " + "; ".join(details) if details else "No non-loopback IP addresses found."

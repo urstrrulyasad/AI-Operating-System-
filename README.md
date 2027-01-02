@@ -48,18 +48,53 @@ flowchart TD
 - See [docs/HARDWARE_REQUIREMENTS.md](docs/HARDWARE_REQUIREMENTS.md).
 
 ## Download ISO & Reconstruction
-Download builds from **[GitHub Releases](https://github.com/urstrrulyasad/AI-Operating-System-/releases)** (`vision-dev` rolling pre-release on `main`, or versioned `v*` tags).
+The [rolling development preview](https://github.com/urstrrulyasad/AI-Operating-System-/releases/tag/vision-dev)
+is **unsigned and live-only**. It is not a permanent installer. Save the image
+on your computer first, not directly on the USB. Back up your USB before
+flashing: writing the image erases the selected drive.
 
-Because Vision OS ISOs (~2.63 GB) exceed GitHub's 2 GiB per-asset limit, releases automatically split into `vision-os-amd64.iso.part-*` with SHA-256 verification scripts:
+### One-command download from a source checkout
 
-- **Windows (PowerShell):**
-  ```powershell
-  .\reconstruct-iso.ps1
-  ```
-- **Linux:**
-  ```bash
-  chmod +x reconstruct-iso.sh && ./reconstruct-iso.sh
-  ```
+Run **one** of these commands from the repository root with Python 3.11+
+(no packages required). The tool downloads only public metadata and image
+data, never executes release scripts, and never flashes a drive.
+
+```bash
+# Linux or macOS
+python3 scripts/download-vision.py --output-dir ./vision-preview
+```
+```powershell
+# Windows
+py -3 scripts/download-vision.py --output-dir .\vision-preview
+```
+
+Use a new private folder on a local filesystem that supports hard links
+(e.g. NTFS, ext4 or APFS). Allow **twice the image size** in free space.
+Add `--check` to inspect metadata without downloading the image, or
+`--tag vX.Y.Z` to select an existing versioned release. Retry the same command
+after an interruption: completed parts are reused and verified again. A new
+rolling build may need more space. If a cached part fails verification,
+start in a fresh folder. After success, keep `vision-os-amd64.iso`; the
+`.vision-downloads` cache is no longer needed.
+
+### Manual download (also works if GitHub API limits are reached)
+
+1. Open [Releases](https://github.com/urstrrulyasad/AI-Operating-System-/releases).
+   Use **Assets**, not the source ZIP. Use a fresh folder for each build.
+2. Download **all** numbered `vision-os-amd64.iso.part-*` files from the same
+   build, plus `ISO_PARTS_MANIFEST.txt`, `PART_SHA256SUMS`, `SHA256SUMS` and
+   your platform's reconstruction script. If a single ISO is offered instead,
+   download it and `SHA256SUMS`, then skip reconstruction.
+3. Review the script and run it from the download folder:
+   - Windows PowerShell: `.\reconstruct-iso.ps1`
+   - Linux (GNU coreutils): `bash reconstruct-iso.sh`
+4. Compare the final SHA-256 against the first field of `SHA256SUMS`:
+   Windows `Get-FileHash .\vision-os-amd64.iso -Algorithm SHA256` or Linux
+   `sha256sum vision-os-amd64.iso`. If anything differs, **do not flash**.
+
+Checksums catch incomplete or mixed downloads, not a compromised publisher.
+The preview can change between downloads. See the [USB boot guide](docs/USB_BOOT_GUIDE.md)
+for the next step.
 
 ## Build from Source
 
