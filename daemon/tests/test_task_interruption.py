@@ -3,6 +3,8 @@ import time
 from pathlib import Path
 import zipfile
 
+import pytest
+
 from fastapi.testclient import TestClient
 
 from test_agent_and_api import _make_app
@@ -187,3 +189,83 @@ def test_failed_or_cancelled_followup_does_not_reuse_prior_stream_rate(tmp_path)
             assert result["task_status"] == ("partial" if mode == "failed" else "cancelled")
             assert result["inference_timing"] is None
             assert result["tokens_per_sec"] == 0.0
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_stop_before_learning_feedback_does_not_write_preference(tmp_path, replace):
+    """A delayed HUD event must not let cancelled local feedback mutate policy."""
+    from threading import Event
+
+    app = _make_app(tmp_path, [{"type": "reply", "text": "Replacement answer."}])
+    before_feedback = Event()
+    release = Event()
+    original_emit = app.state.agent.emit
+
+    async def stalled_delivery(event):
+        await original_emit(event)
+        # A synthetic delayed HUD delivery before any learning mutation.
+        if event["type"] == "agent_selected" and not before_feedback.is_set():
+            before_feedback.set()
+            assert await asyncio.to_thread(release.wait, 3)
+
+    app.state.agent.emit = stalled_delivery
+    learning = app.state.agent.learning
+    assert learning.get_user_guard("system_volume") is None
+
+    with TestClient(app) as client:
+        request = client.post("/api/voice/tasks", json={"text": "Always ask before system_volume"})
+        assert request.status_code == 202
+        old = request.json()["task_id"]
+        try:
+            assert before_feedback.wait(3)
+            if replace:
+                response = client.post("/api/voice/tasks", json={
+                    "text": "Explain a fresh concept.", "replace_current": True,
+                })
+                assert response.status_code == 202
+                new = response.json()["task_id"]
+            else:
+                assert client.post("/api/cancel").status_code == 200
+        finally:
+            release.set()
+        result = wait_finished(client, old)
+        assert learning.get_user_guard("system_volume") is None
+        assert result["task_status"] == "cancelled"
+        assert not result["ok"]
+        if replace:
+            assert wait_finished(client, new)["reply"] == "Replacement answer."
+
+        # The same explicitly requested feedback still works on a fresh turn.
+        fresh = client.post("/api/ask", json={"text": "Always ask before system_volume"}).json()
+        assert fresh["ok"] and fresh["task_status"] == "answered"
+        assert learning.get_user_guard("system_volume") == "always_confirm"
+
+
+def test_stop_after_learning_feedback_keeps_already_applied_guard(tmp_path):
+    """A late Stop is not an undo of a completed local preference mutation."""
+    from threading import Event
+
+    app = _make_app(tmp_path, [])
+    applied, release = Event(), Event()
+    original_emit = app.state.agent.emit
+
+    async def stalled_reply(event):
+        if event["type"] == "reply":
+            applied.set()
+            assert await asyncio.to_thread(release.wait, 3)
+        await original_emit(event)
+
+    app.state.agent.emit = stalled_reply
+    learning = app.state.agent.learning
+    with TestClient(app) as client:
+        response = client.post("/api/voice/tasks", json={"text": "Always ask before system_volume"})
+        assert response.status_code == 202
+        try:
+            assert applied.wait(3)
+            assert learning.get_user_guard("system_volume") == "always_confirm"
+            assert client.post("/api/cancel").status_code == 200
+        finally:
+            release.set()
+        result = wait_finished(client, response.json()["task_id"])
+        assert result["ok"] and result["task_status"] == "answered"
+        assert learning.get_user_guard("system_volume") == "always_confirm"
+        assert not app.state.agent.safety.list_pending()
