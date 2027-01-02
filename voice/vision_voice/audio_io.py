@@ -453,7 +453,8 @@ class PCMStream:
                   cancelled: Callable[[], bool] | None = None,
                   quiet_observer: Callable[[float], None] | None = None,
                   continue_threshold: float | None = None,
-                  ambient_observer: Callable[[float], None] | None = None) -> bytes:
+                  ambient_observer: Callable[[float], None] | None = None,
+                  idle_ready: Callable[[], bool] | None = None) -> bytes:
         """Wait for speech (using speech-band RMS + hysteresis), keep 300ms pre-roll, stop on 600ms pause."""
         before = deque(maxlen=3)
         spoken: list[bytes] = []
@@ -489,7 +490,7 @@ class PCMStream:
                         quiet_observer(level)
                     before.append(frame)
                     wait_frames -= 1
-                    if wait_frames <= 0:
+                    if wait_frames <= 0 or (idle_ready is not None and idle_ready()):
                         return b""
             else:
                 spoken.append(frame)
