@@ -258,3 +258,98 @@ def test_public_asset_redirects_remain_restricted(url):
     req = downloader.Request(DEV + "BUILD_INFO.json")
     with pytest.raises(ValueError, match="Unexpected release download location"):
         downloader.GitHubOnly().redirect_request(req, None, 302, "", {}, url)
+
+
+def recovery_record(commit, content):
+    return (f"Vision OS ISO checksum v1\ncommit={commit}\n"
+            f"sha256={hashlib.sha256(content).hexdigest()}  {ISO}\n").encode("ascii")
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda x: x.replace(b"v1", b"v2"),
+    lambda x: x.replace(b"Vision OS", b"Other OS"),
+    lambda x: x.replace(b"\n", b"\r\n"),
+    lambda x: x[:-1],
+    lambda x: x + x,
+    lambda x: x.replace(b"commit=", b"commit=0"),
+    lambda x: x.replace(b"  vision", b"  ../vision"),
+    lambda x: x.replace(b"a" * 40, b"A" * 40),
+])
+def test_recovery_record_strict_format(mutate):
+    record = recovery_record("a" * 40, b"image")
+    assert downloader.parse_recovery_record(record) == ("a" * 40, hashlib.sha256(b"image").hexdigest())
+    with pytest.raises(ValueError, match="checksum v1"):
+        downloader.parse_recovery_record(mutate(record))
+
+
+def test_ed25519_recovery_verifier_public_vector():
+    # RFC 8032 section 7.1, TEST 1 (empty message): public verification
+    # material only; never generate a key or sign content in these tests.
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    public = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    signature = bytes.fromhex(
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    )
+    pem = Ed25519PublicKey.from_public_bytes(public).public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+    downloader.verify_recovery_signature(b"", signature, pem)
+    with pytest.raises(ValueError, match="Invalid recovery record signature"):
+        downloader.verify_recovery_signature(recovery_record("a" * 40, b"image"), signature, pem)
+
+
+def test_signed_local_cli_verification_and_fail_closed(tmp_path, monkeypatch, capsys):
+    image = tmp_path / ISO
+    image.write_bytes(b"fixture image")
+    commit = "a" * 40
+    record = tmp_path / "record"
+    record.write_bytes(recovery_record(commit, image.read_bytes()))
+    sig = tmp_path / "sig"
+    sig.write_bytes(downloader.base64.b64encode(b"s" * 64) + b"\n")
+    key = tmp_path / "pub.pem"
+    key.write_bytes(b"fixture public key")
+    reads = []
+
+    def no_network(*args):
+        raise AssertionError("Signed verification must not access the network")
+
+    def trusted_fixture_verifier(msg, signature, pub):
+        reads.append(msg)
+        if (msg, signature, pub) != (recovery_record(commit, b"fixture image"), b"s" * 64, b"fixture public key"):
+            raise ValueError("Invalid fixture signature")
+
+    monkeypatch.setattr(downloader, "get", no_network)
+    monkeypatch.setattr(downloader, "verify_recovery_signature", trusted_fixture_verifier)
+    argv = ["download-vision.py", "--verify-signed-local", str(image), "--checksum-record", str(record),
+            "--signature", str(sig), "--trusted-public-key", str(key), "--expected-commit"]
+    monkeypatch.setattr(downloader.sys, "argv", argv + [commit])
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
+    assert downloader.main() == 0
+    assert "Ed25519 signature verified" in capsys.readouterr().out
+    assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
+
+    monkeypatch.setattr(downloader.sys, "argv", argv + ["b" * 40])
+    assert downloader.main() == 1
+    assert len(reads) == 1
+    monkeypatch.setattr(downloader.sys, "argv", argv + [commit])
+    image.write_bytes(b"tampered")
+    assert downloader.main() == 1
+    image.write_bytes(b"fixture image")
+    record.write_bytes(recovery_record(commit, b"other image"))
+    assert downloader.main() == 1
+    record.write_bytes(recovery_record(commit, b"fixture image"))
+    sig.write_bytes(b"x" * 129)
+    assert downloader.main() == 1
+    sig.write_bytes(b"not base64")
+    assert downloader.main() == 1
+    sig.unlink()
+    assert downloader.main() == 1
+    assert "Verified retained ISO" not in capsys.readouterr().out
+
+    monkeypatch.setattr(downloader.sys, "argv", ["download-vision.py", "--verify-signed-local", str(image)])
+    assert downloader.main() == 1
+    monkeypatch.setattr(downloader.sys, "argv", ["download-vision.py", "--verify-local", str(image),
+                                                "--expected-sha256", hashlib.sha256(image.read_bytes()).hexdigest(),
+                                                "--signature", str(sig)])
+    assert downloader.main() == 1

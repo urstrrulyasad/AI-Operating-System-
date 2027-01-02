@@ -105,6 +105,42 @@ flash the image. The tool never writes to the retained file or USB. See the
 this is **not** an in-place system rollback, data restoration, or signature
 verification. Keep separate backups of personal data.
 
+### Offline verification of a separately signed recovery image
+
+The public rolling preview remains **unsigned**. This optional verifier is for
+a retained image for which you already have an authenticated checksum record,
+a detached signature, an independently trusted Ed25519 public key, and the
+expected commit recorded through a trusted channel. Do not trust a key simply
+because it was downloaded alongside the ISO. The command refuses missing or
+invalid signatures and never falls back to checksum-only verification.
+
+Use Python 3.11+ with the project's existing `cryptography>=43.0.0` dependency
+installed in your trusted Python environment:
+
+```bash
+python3 scripts/download-vision.py --verify-signed-local ./previous/vision-os-amd64.iso --checksum-record ./previous/ISO_CHECKSUM_V1.txt --signature ./previous/ISO_CHECKSUM_V1.txt.sig --trusted-public-key ./trusted/recovery.pub.pem --expected-commit <recorded-commit>
+```
+
+On Windows use `py -3` instead of `python3` with the same arguments. Replace
+the placeholder with the actual 40 lowercase hexadecimal characters. The
+verification record format is exactly three ASCII lines (LF, including after
+the last line):
+
+```text
+Vision OS ISO checksum v1
+commit=<40 lowercase hexadecimal characters>
+sha256=<64 lowercase hexadecimal characters>  vision-os-amd64.iso
+```
+
+Use the literal header, two spaces before the filename, and no placeholders
+in a real record. The signature must cover these exact bytes using Ed25519
+and be canonical standard Base64 with a final LF; the public key must be a
+PEM-encoded Ed25519 public key (SubjectPublicKeyInfo). The verifier checks
+the signature, expected commit, and retained ISO SHA-256 offline; it does not
+issue signatures, fetch trust roots, install or roll back a system, establish
+freshness, or replace independent testing and backups. No signed release or
+publisher key is currently provided by the public preview.
+
 ### Manual download (also works if GitHub API limits are reached)
 
 1. Open [Releases](https://github.com/urstrrulyasad/AI-Operating-System-/releases).
