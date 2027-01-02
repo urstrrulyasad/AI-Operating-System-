@@ -53,9 +53,11 @@ class StreamServer:
         self.server = await asyncio.start_server(self.respond, "127.0.0.1", 0)
         config = VisionConfig()
         config = replace(config, model=replace(config.model, port=self.server.sockets[0].getsockname()[1]))
-        return LlamaServerClient(config)
+        self.client = LlamaServerClient(config)
+        return self.client
 
     async def __aexit__(self, *args):
+        await self.client.aclose()
         self.server.close()
         await self.server.wait_closed()
         for writer in list(self.connections):

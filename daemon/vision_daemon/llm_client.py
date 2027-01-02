@@ -83,6 +83,8 @@ class LlamaServerClient:
         self.config = config
         self._schema: dict[str, Any] | None = None
         self._gbnf: str | None = None
+        self._generation_http: httpx.AsyncClient | None = None
+        self._health_http: httpx.AsyncClient | None = None
         self.on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._load_constraints()
 
@@ -92,16 +94,44 @@ class LlamaServerClient:
         if self.config.gbnf_path.is_file():
             self._gbnf = self.config.gbnf_path.read_text(encoding="utf-8")
 
+    def _http(self, *, health: bool = False) -> httpx.AsyncClient:
+        # Client construction initializes HTTP/TLS transport state even for
+        # localhost. Reuse bounded, process-local pools across warm requests.
+        # Health has a separate pool so status checks cannot occupy the one
+        # generation connection.
+        attr = "_health_http" if health else "_generation_http"
+        client = getattr(self, attr)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(
+                timeout=2.0 if health else 90.0, trust_env=False,
+                limits=httpx.Limits(max_connections=2 if health else 1,
+                                    max_keepalive_connections=2 if health else 1,
+                                    keepalive_expiry=30.0),
+            )
+            setattr(self, attr, client)
+        # No local model/session cookies are part of the protocol.
+        client.cookies.clear()
+        return client
+
+    async def aclose(self) -> None:
+        clients = [c for c in (self._health_http, self._generation_http) if c is not None]
+        self._health_http = self._generation_http = None
+        await asyncio.gather(*(c.aclose() for c in clients))
+
     async def health(self) -> dict[str, Any]:
         url = f"{self.config.model.base_url}/health"
+        client = None
         try:
-            async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
-                resp = await client.get(url)
-                if resp.status_code == 200:
-                    return {"online": True, "model_id": self.config.model.id, "preset": self.config.model.preset}
-                return {"online": False, "status_code": resp.status_code, "model_id": self.config.model.id}
+            client = self._http(health=True)
+            resp = await client.get(url)
+            if resp.status_code == 200:
+                return {"online": True, "model_id": self.config.model.id, "preset": self.config.model.preset}
+            return {"online": False, "status_code": resp.status_code, "model_id": self.config.model.id}
         except Exception as exc:
             return {"online": False, "error": str(exc), "model_id": self.config.model.id}
+        finally:
+            if client is not None:
+                client.cookies.clear()
 
     async def complete(self, messages: list[dict[str, str]]) -> LLMResponse:
         url = f"{self.config.model.base_url}/v1/chat/completions"
@@ -161,58 +191,61 @@ class LlamaServerClient:
                     continue
 
         reporter = asyncio.create_task(report_progress()) if notify is not None else None
+        client = None
         try:
             # Bound total generation time as well as the HTTP read timeout.
             async with asyncio.timeout(90):
-                async with httpx.AsyncClient(timeout=90.0, trust_env=False) as client:
-                    async with client.stream("POST", url, json=payload) as resp:
-                        resp.raise_for_status()
-                        if "text/event-stream" not in resp.headers.get("content-type", "").lower():
-                            raise LLMUnavailableError("Vision Core returned a non-streaming response.")
-                        async for line in resp.aiter_lines():
-                            if not line.startswith("data:"):
+                client = self._http()
+                async with client.stream("POST", url, json=payload) as resp:
+                    resp.raise_for_status()
+                    if "text/event-stream" not in resp.headers.get("content-type", "").lower():
+                        raise LLMUnavailableError("Vision Core returned a non-streaming response.")
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            done = True
+                            break
+                        event = _strict_json(data)
+                        if not isinstance(event, dict) or event.get("error"):
+                            raise LLMUnavailableError("Vision Core returned a generation error.")
+                        timings = event.get("timings") or timings
+                        for choice in event.get("choices", []):
+                            if choice.get("index", 0) != 0:
                                 continue
-                            data = line[5:].strip()
-                            if data == "[DONE]":
-                                done = True
-                                break
-                            event = _strict_json(data)
-                            if not isinstance(event, dict) or event.get("error"):
-                                raise LLMUnavailableError("Vision Core returned a generation error.")
-                            timings = event.get("timings") or timings
-                            for choice in event.get("choices", []):
-                                if choice.get("index", 0) != 0:
-                                    continue
-                                reason = choice.get("finish_reason")
-                                if finished:
-                                    raise LLMUnavailableError("Vision Core returned a choice after generation completed.")
-                                if reason is not None:
-                                    if reason != "stop":
-                                        raise LLMUnavailableError("Vision Core generation did not complete normally.")
-                                    finished = True
-                                # Never forward raw tokens, tool arguments, or reasoning.
-                                delta_obj = choice.get("delta")
-                                if delta_obj is None:
-                                    delta_obj = {}
-                                if not isinstance(delta_obj, dict):
-                                    raise LLMUnavailableError("Vision Core returned an invalid delta.")
-                                delta = delta_obj.get("content")
-                                if delta is None:
-                                    delta = ""
-                                if not isinstance(delta, str):
-                                    raise LLMUnavailableError("Vision Core returned an invalid content delta.")
-                                if delta:
-                                    chars += len(delta)
-                                    if chars > 32768:
-                                        raise LLMUnavailableError("Vision Core exceeded its response limit.")
-                                    chunks.append(delta)
-                                    received += 1
-                                    if received == 1:
-                                        first_content_ms = (time.perf_counter() - t0) * 1000.0
-                                        first_content.set()
+                            reason = choice.get("finish_reason")
+                            if finished:
+                                raise LLMUnavailableError("Vision Core returned a choice after generation completed.")
+                            if reason is not None:
+                                if reason != "stop":
+                                    raise LLMUnavailableError("Vision Core generation did not complete normally.")
+                                finished = True
+                            # Never forward raw tokens, tool arguments, or reasoning.
+                            delta_obj = choice.get("delta")
+                            if delta_obj is None:
+                                delta_obj = {}
+                            if not isinstance(delta_obj, dict):
+                                raise LLMUnavailableError("Vision Core returned an invalid delta.")
+                            delta = delta_obj.get("content")
+                            if delta is None:
+                                delta = ""
+                            if not isinstance(delta, str):
+                                raise LLMUnavailableError("Vision Core returned an invalid content delta.")
+                            if delta:
+                                chars += len(delta)
+                                if chars > 32768:
+                                    raise LLMUnavailableError("Vision Core exceeded its response limit.")
+                                chunks.append(delta)
+                                received += 1
+                                if received == 1:
+                                    first_content_ms = (time.perf_counter() - t0) * 1000.0
+                                    first_content.set()
         except (httpx.HTTPError, TimeoutError, ValueError, TypeError, AttributeError, RecursionError) as exc:
             raise LLMUnavailableError(f"Vision Core generation failed: {type(exc).__name__}") from exc
         finally:
+            if client is not None:
+                client.cookies.clear()
             # Join before relinquishing the task slot: late updates from an
             # abandoned turn must not reach the next session.
             if reporter is not None:
