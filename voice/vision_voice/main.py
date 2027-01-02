@@ -347,16 +347,29 @@ def main() -> int:
             stream.close()
             stream = None
 
-    def speak(text: str) -> None:
+    def speak(text: str) -> bool:
         nonlocal last_spoken_end
         # Do not record our own TTS into the wake buffer.
         close_stream()
-        count = tts.speak(text)
+        # Observe the flag without consuming it. The normal PTT path must
+        # recheck permissions and device state before opening the microphone.
+        def cancelled() -> bool:
+            return stop_requested or any(p.is_file() for p in _ptt_trigger_paths()) or paused()
+
+        try:
+            count = tts.speak_interruptibly(text, cancelled)
+        except Exception as exc:
+            _log(f"Speech playback failed: {type(exc).__name__}")
+            count = 0
+        last_spoken_end = time.monotonic()
+        if count is None:
+            set_state(VoiceState.INTERRUPTED)
+            return False
         if tts.last_engine:
             diag["tts_engine"] = tts.last_engine
         if not count:
             diag["last_error"] = "Speech playback failed."
-        last_spoken_end = time.monotonic()
+        return True
 
     def paused(force: bool = False) -> bool:
         nonlocal last_privacy_check, privacy_paused
@@ -583,7 +596,8 @@ def main() -> int:
                                 and prefs.get("always_speak", True) and tts.available()):
                             close_stream()
                             set_state(VoiceState.SPEAKING)
-                            speak(reply)
+                            if not speak(reply):
+                                continue
                         set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                 except httpx.HTTPError:
                     pass  # transient polling failures do not stop wake recognition
@@ -735,7 +749,8 @@ def main() -> int:
                             # No immediate command: acknowledge the wake word, then listen.
                             if current_prefs.get("always_speak", True) and tts.available():
                                 set_state(VoiceState.SPEAKING, message="Wake word recognized.")
-                                speak("Yes, I am listening.")
+                                if not speak("Yes, I am listening."):
+                                    continue
                                 set_state(VoiceState.LISTENING_FOR_COMMAND, message="Listening for command...")
                             follow, follow_pcm = capture(6.0, mic_target, max(0.0005, user_sens * 0.6))
                         if not follow:
@@ -846,6 +861,7 @@ def main() -> int:
                 backoff_sec = min(15.0, backoff_sec * 1.5)
     finally:
         close_stream()
+        tts.interrupt()
         privacy_client.close()
         task_client.close()
         set_state(VoiceState.DISABLED)

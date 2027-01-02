@@ -82,6 +82,8 @@ class VisionAgent:
         self._busy_lock = asyncio.Lock()
         self._generation = 0
         self._active_session_id: str | None = None
+        if isinstance(llm, LlamaServerClient):
+            llm.on_progress = self._inference_progress
         self._cached_prompt_mtime: int = -1
         self._cached_prompt_base: str = ""
         self._cached_catalog: str = ""
@@ -126,6 +128,15 @@ class VisionAgent:
                 yield True
             finally:
                 self._active_session_id = None
+
+    async def _inference_progress(self, event: dict[str, Any]) -> None:
+        # Progress is scoped to the active task and is never a partial reply.
+        if self._active_session_id is not None and not self._cancel_event.is_set():
+            try:
+                async with asyncio.timeout(0.15):
+                    await self.emit({**event, "session_id": self._active_session_id})
+            except TimeoutError:
+                pass  # A slow HUD must not stall local generation.
 
     async def _interruptible(self, work):
         """Cancel only operations whose cancellation semantics we control."""

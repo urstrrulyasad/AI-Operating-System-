@@ -100,3 +100,9 @@ export interface VoiceStatus {
   audio_available: boolean;
   muted: boolean;
 }
+
+/** Rounded, non-content inference activity, not an estimate of completion. */
+export interface InferenceProgress {
+  elapsedSeconds: number;
+  receiving: boolean;
+}

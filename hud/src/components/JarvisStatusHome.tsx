@@ -1,15 +1,16 @@
 import React, { useState } from 'react';
 import { Activity, ArrowUpRight, Battery, Check, ChevronRight, Cpu, Folder, Globe2, HardDrive, Maximize2, Mic, MicOff, Minimize2, Send, Settings, ShieldCheck, ShieldAlert, Square, Terminal, Wifi, WifiOff } from 'lucide-react';
 import {LiveWorkspacePreview} from './LiveWorkspacePreview';
-import type { AgentState, AuditEntry, ChatEntry, IntegrityReport, SystemStats, ToolStep, VoiceStatus } from '../types';
+import type { AgentState, AuditEntry, ChatEntry, InferenceProgress, IntegrityReport, SystemStats, ToolStep, VoiceStatus } from '../types';
 
 interface Props {
   connected: boolean; state: AgentState; voice: VoiceStatus; activeTool: string | null;
   liveSteps: ToolStep[]; audit: AuditEntry[]; stats: SystemStats | null; integrity: IntegrityReport | null;
+  inferenceProgress?: InferenceProgress | null;
   messages: ChatEntry[]; tokensPerSec: number; llmOnline: boolean; compact: boolean;
   onOpenDesktop: () => void; modeSwitching?: boolean; modeError?: string; taskOutcome?: string;
   onToggleCompact: () => void; onToggleMute: () => void; onOpenTerminal: () => void;
-  onOpenSettings: () => void; onCancel: () => void; onSend: (text: string) => void;
+  onOpenSettings: () => void; onCancel: () => void; onSend: (text: string) => boolean | void;
 }
 
 const readable = (s: string) => s.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
@@ -60,9 +61,10 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
   const [command,setCommand] = useState('');
   const [sideTab,setSideTab] = useState<'workspace'|'system'>('workspace');
   const busy = ['thinking','executing','awaiting_approval','speaking'].includes(p.state);
-  const active = busy || ['listening','transcribing','speaking'].includes(p.voice.state);
+  const active = p.connected && (busy || ['listening','transcribing','speaking'].includes(p.voice.state));
   const key = p.state === 'idle' ? p.voice.muted ? 'muted' : p.voice.state : p.state;
-  const label = !p.connected ? 'Core disconnected' : states[key] || 'Standby';
+  const progress = p.connected && busy ? p.inferenceProgress : null;
+  const label = !p.connected ? 'Core disconnected' : progress ? 'Generating response' : states[key] || 'Standby';
   const verified = p.integrity?.verified === true;
   const locked = p.integrity?.enforced && p.integrity.verified === false;
   const ready = p.connected && !locked && p.voice.enabled && !p.voice.muted && p.voice.audio_available && !['idle','disabled','muted','mic_overloaded'].includes(p.voice.state);
@@ -71,14 +73,21 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
   const activity = p.liveSteps.length ? p.liveSteps.slice(-6).map((s,i)=>({key:`s-${i}`,tool:s.tool,status:s.status})) :
     p.audit.filter(a=>a.event_type==='tool_call' && a.tool_name).slice(0,5).map(a=>({key:String(a.id),tool:a.tool_name!,status:a.decision||'unknown'}));
   const canSend = p.connected && !locked && !busy;
-  function submit(e: React.FormEvent) {e.preventDefault(); if(canSend&&command.trim()){p.onSend(command.trim());setCommand('');}}
+  const micLabel = !p.connected ? 'Microphone status unknown' : p.voice.muted ? 'Unmute microphone' : 'Mute microphone';
+  function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (canSend && command.trim() && p.onSend(command.trim()) !== false) setCommand('');
+  }
   return <main className={`vision-command-deck ${p.compact?'vision-compact':''}`}>
     <header className="deck-header">
       <div className="deck-brand"><div className="vision-mark">V</div><div><strong>VISION<span> OS</span></strong><small>LOCAL INTELLIGENCE</small></div></div>
-      <div className="deck-link"><span className={p.connected?'live-dot':'offline-dot'}/>{p.connected?'CORE LINKED':'OFFLINE'}<span className="header-divider"/> {verified?<ShieldCheck size={16}/>:<ShieldAlert size={16}/>} {verified?'SEALED':locked?'LOCKED':'VERIFYING'}</div>
+      <div className="deck-link"><span className={p.connected?'live-dot':'offline-dot'}/>{p.connected?'CORE LINKED':'OFFLINE'}<span className="header-divider"/> {verified?<ShieldCheck size={16}/>:<ShieldAlert size={16}/>} {!p.connected?'UNKNOWN':verified?'SEALED':locked?'LOCKED':'VERIFYING'}</div>
       <nav className="deck-controls">
         <div className="mode-switch" aria-label="Desktop mode"><span aria-current="true">AI Mode</span><button disabled={p.modeSwitching} onClick={p.onOpenDesktop} title="Switch to manual desktop (Super+N)">Desktop</button></div>
-        <button title={p.voice.muted?'Unmute microphone':'Mute microphone'} aria-label={p.voice.muted?'Unmute microphone':'Mute microphone'} aria-pressed={p.voice.muted} onClick={p.onToggleMute}>{p.voice.muted?<MicOff size={18}/>:<Mic size={18}/>}</button>
+        <button title={micLabel} aria-label={micLabel} disabled={!p.connected}
+          aria-pressed={p.connected ? p.voice.muted : undefined} onClick={p.onToggleMute}>
+          {!p.connected ? <WifiOff size={18}/> : p.voice.muted ? <MicOff size={18}/> : <Mic size={18}/>}
+        </button>
         <button title="Terminal" aria-label="Terminal" onClick={p.onOpenTerminal}><Terminal size={18}/></button>
         <button title="Settings" aria-label="Settings" onClick={p.onOpenSettings}><Settings size={18}/></button>
         <button title={p.compact?'Expand interface':'Compact interface'} aria-label={p.compact?'Expand interface':'Compact interface'} onClick={p.onToggleCompact}>{p.compact?<Maximize2 size={18}/>:<Minimize2 size={18}/>}</button>
@@ -94,13 +103,13 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
         <div className="last-response"><h3>Last response</h3><p>{lastAssistant?.text||'No response yet.'}</p></div>
       </aside>
       <section className="deck-main">
-        <div className="core-label"><span className={ready?'live-dot':'offline-dot'}/>{p.voice.muted?'MICROPHONE PAUSED':ready?'VOICE AVAILABLE':p.voice.state==='mic_overloaded'?'MIC INPUT OVERLOADED':'VOICE NOT READY'}</div>
+        <div className="core-label"><span className={ready?'live-dot':'offline-dot'}/>{!p.connected?'MIC STATUS UNKNOWN':p.voice.muted?'MICROPHONE PAUSED':ready?'VOICE AVAILABLE':p.voice.state==='mic_overloaded'?'MIC INPUT OVERLOADED':'VOICE NOT READY'}</div>
         <Core active={active}/>
-        <div className="core-status" role="status"><h1>{label}</h1><p>{p.activeTool?`${readable(p.activeTool)} in progress`:busy?'Processing your request':ready?'Say “Hey Vision” or enter a command.':'Enter a command or check voice settings.'}</p></div>
+        <div className="core-status" role="status"><h1>{label}</h1><p>{!p.connected?'Reconnecting automatically. Use Super+N to switch to Desktop.':progress?progress.receiving?'Receiving model output':'Waiting for model output':p.activeTool?`${readable(p.activeTool)} in progress`:busy?'Processing your request':ready?'Say “Hey Vision” or enter a command.':'Enter a command or check voice settings.'}</p>{progress&&<p aria-hidden="true" data-testid="inference-elapsed">{progress.elapsedSeconds}s elapsed</p>}</div>
         {p.modeError&&<p role="alert" className="mode-error">{p.modeError}</p>}
         {busy&&<button className="stop-task" onClick={p.onCancel}><Square size={13}/> Stop task</button>}
         <form className="command-entry" onSubmit={submit}>
-          <Mic size={18}/><input aria-label="Ask Vision" placeholder={busy?'Task in progress…':'Ask Vision to do anything supported…'} value={command} onChange={e=>setCommand(e.target.value)} disabled={!canSend} maxLength={4000}/>
+          <Mic size={18}/><input aria-label="Ask Vision" placeholder={!p.connected?'Waiting for Vision Core…':busy?'Task in progress…':'Ask Vision to do anything supported…'} value={command} onChange={e=>setCommand(e.target.value)} disabled={!canSend} maxLength={4000}/>
           <button title="Send command" aria-label="Send command" type="submit" disabled={!canSend||!command.trim()}><Send size={18}/></button>
         </form>
         <div className="quick-actions">
