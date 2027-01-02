@@ -700,13 +700,16 @@ def main() -> int:
                         completed_task = active_task
                         active_task = None
                         replace_next = False
-                        reply = str(data.get("reply") or "Task result unavailable.")
+                        reply = data["reply"]
                         diag["last_result"] = redact_log_text(reply)[:240]
                         _log(f"voice task outcome={data.get('task_status', 'unknown')}")
                         if (completed_task != silenced_task and data.get("task_status") != "cancelled" and not paused(force=True)
-                                and prefs.get("always_speak", True) and tts.available()):
+                                and prefs.get("always_speak", True) and tts.available()
+                                and not _ptt_pending()):
                             close_stream()
-                            if not speak(reply):
+                            # A new PTT during the status read/capture close
+                            # takes priority over starting old reply playback.
+                            if _ptt_pending() or not speak(reply):
                                 continue
                         set_state(VoiceState.LISTENING_FOR_WAKE_WORD)
                 except httpx.HTTPError:
