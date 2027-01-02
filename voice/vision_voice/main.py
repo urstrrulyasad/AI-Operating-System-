@@ -242,6 +242,28 @@ def _compute_readiness(state: VoiceState, pw_ok: bool, daemon_ok: bool, stt_ok: 
     return "green"
 
 
+def _idle_task_probe(client: httpx.Client, url: str):
+    """End only a quiet scan early. Never authorize playback from a probe:
+    the main loop rechecks privacy, device, PTT and current task status first.
+    """
+    next_check = time.monotonic() + 0.25
+
+    def ready() -> bool:
+        nonlocal next_check
+        if time.monotonic() < next_check:
+            return False
+        try:
+            status = client.get(url, timeout=0.1)
+        except httpx.HTTPError:
+            # Leave retries to the regular loop on an unhealthy connection.
+            next_check = float("inf")
+            return False
+        next_check = time.monotonic() + 0.25
+        return status.status_code in (404, 409, 423) or finished_task_result(status) is not None
+
+    return ready
+
+
 def main() -> int:
     lock_fh = acquire_instance_lock()
     if lock_fh is None:
@@ -423,7 +445,10 @@ def main() -> int:
 
         diag["noise_floor_rms"] = round(noise_floor.floor, 5)
         diag["acoustic_env"] = noise_floor.environment
-        raw = stream.utterance(seconds, threshold, cancelled=cancelled,
+        probe = None
+        if wake_scan and active_task:
+            probe = _idle_task_probe(task_client, f"{daemon_url}/api/voice/tasks/{active_task}")
+        raw = stream.utterance(seconds, threshold, cancelled=cancelled, idle_ready=probe,
                                continue_threshold=noise_floor.continue_threshold(threshold) if wake_scan else threshold * 0.85,
                                ambient_observer=noise_floor.update if wake_scan else None)
         if paused():
