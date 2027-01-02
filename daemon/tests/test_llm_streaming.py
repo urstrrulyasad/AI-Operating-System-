@@ -18,9 +18,11 @@ def event(delta="", finish=None, **extra):
 
 
 class StreamServer:
-    def __init__(self, frames, *, hold=False):
+    def __init__(self, frames, *, hold=False, gate_before=None):
         self.frames = frames
         self.hold = hold
+        self.gate_before = gate_before
+        self.release = asyncio.Event()
         self.disconnected = asyncio.Event()
         self.payload = None
         self.connections = set()
@@ -33,7 +35,9 @@ class StreamServer:
                           if line.lower().startswith(b"content-length:"))
             self.payload = json.loads(await reader.readexactly(length))
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
-            for frame in self.frames:
+            for index, frame in enumerate(self.frames):
+                if index == self.gate_before:
+                    await self.release.wait()
                 writer.write(frame)
                 await writer.drain()
                 await asyncio.sleep(.03)
@@ -57,6 +61,7 @@ class StreamServer:
         return self.client
 
     async def __aexit__(self, *args):
+        self.release.set()
         await self.client.aclose()
         self.server.close()
         await self.server.wait_closed()
@@ -249,3 +254,165 @@ async def test_validated_stream_timing_is_separate_from_decode_rate(tmp_path):
             assert failed["task_status"] == "failed"
             assert failed["inference_timing"] is None
             assert failed["tokens_per_sec"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_whitespace_stream_is_still_waiting_and_timing_starts_at_real_content(tmp_path):
+    import httpx
+    from vision_daemon.config import load_config
+    from vision_daemon.integrity import IntegrityReport
+    from vision_daemon.main import create_app
+
+    fixture = StreamServer([
+        event(" \r\n\t"),
+        event('{"type":"reply","text":"Validated answer."}', finish="stop",
+              timings={"predicted_per_second": 12.3}),
+        b"data: [DONE]\n\n",
+    ], gate_before=1)
+    async with fixture as local_llm:
+        cfg = replace(load_config(), data_dir=tmp_path,
+                      model=replace(load_config().model, port=local_llm.config.model.port))
+        app = create_app(cfg, llm_client=local_llm,
+                         integrity_report=IntegrityReport(True, True, "manifest.sha256", "a" * 64, 7))
+        progress = asyncio.Event()
+        observed = []
+        original = app.state.agent.emit
+
+        async def capture(event):
+            if event["type"] == "inference_progress":
+                observed.append(event)
+                progress.set()
+            await original(event)
+
+        app.state.agent.emit = capture
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+            request = asyncio.create_task(api.post("/api/ask", json={"text": "Explain a difficult concept."}))
+            try:
+                await asyncio.wait_for(progress.wait(), 3)
+                assert not request.done()
+                assert observed[0]["chunks_received"] == 0
+                assert observed[0]["elapsed_ms"] >= 900
+                assert set(observed[0]) == {"type", "elapsed_ms", "chunks_received", "session_id"}
+            finally:
+                fixture.release.set()
+                response = await asyncio.wait_for(request, 3)
+            result = response.json()
+            assert result["reply"] == "Validated answer."
+            assert result["inference_timing"]["first_content_ms"] >= observed[0]["elapsed_ms"] - 1
+            assert result["inference_timing"]["stream_ms"] >= result["inference_timing"]["first_content_ms"]
+            assert result["tokens_per_sec"] == 12.3
+
+
+@pytest.mark.asyncio
+async def test_stop_during_whitespace_only_stream_closes_generation_without_reply(tmp_path):
+    import httpx
+    from vision_daemon.config import load_config
+    from vision_daemon.integrity import IntegrityReport
+    from vision_daemon.main import create_app
+
+    fixture = StreamServer([event("   \t")], hold=True)
+    async with fixture as local_llm:
+        cfg = replace(load_config(), data_dir=tmp_path,
+                      model=replace(load_config().model, port=local_llm.config.model.port))
+        app = create_app(cfg, llm_client=local_llm,
+                         integrity_report=IntegrityReport(True, True, "manifest.sha256", "a" * 64, 7))
+        tick = asyncio.Event()
+        observed = []
+        original = app.state.agent.emit
+
+        async def capture(event):
+            if event["type"] == "inference_progress":
+                observed.append(event)
+                tick.set()
+            await original(event)
+
+        app.state.agent.emit = capture
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+            submitted = await api.post("/api/voice/tasks", json={"text": "Explain an unusual concept."})
+            assert submitted.status_code == 202
+            task_id = submitted.json()["task_id"]
+            try:
+                await asyncio.wait_for(tick.wait(), 3)
+                assert observed[0]["chunks_received"] == 0
+            finally:
+                assert (await api.post("/api/cancel")).status_code == 200
+                await asyncio.wait_for(fixture.disconnected.wait(), 2)
+                async with asyncio.timeout(2):
+                    while True:
+                        state = (await api.get(f"/api/voice/tasks/{task_id}")).json()
+                        if state["state"] == "finished":
+                            break
+                        await asyncio.sleep(.01)
+            assert state["result"]["task_status"] == "cancelled"
+            assert state["result"]["reply"] == "Task stopped."
+            assert state["result"]["inference_timing"] is None
+            assert state["result"]["tokens_per_sec"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frames", [
+    [event('{"type":"reply","text":"private"}', finish="stop",
+           metadata="x" * (520 * 1024)), b"data: [DONE]\n\n"],
+    [b": ignored comment\n" * 270000,
+     event('{"type":"reply","text":"private"}', finish="stop"), b"data: [DONE]\n\n"],
+])
+async def test_oversized_noncontent_transport_is_rejected(frames):
+    async with StreamServer(frames) as client:
+        with pytest.raises(LLMUnavailableError, match="stream limit"):
+            await client.complete([])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("character,min_bytes", [("é", 190000), ("😀", 380000)])
+async def test_long_valid_utf8_envelope_survives_stream_line_bound(character, min_bytes):
+    # Nearly the existing 32K decoded-character limit. Outer JSON escapes
+    # every non-ASCII character, substantially increasing raw SSE bytes.
+    text = character * 32000
+    raw = json.dumps({"type": "reply", "text": text}, ensure_ascii=False)
+    frame = event(raw, finish="stop").replace(b"\n", b"\r\n")
+    assert len(frame) > min_bytes
+    async with StreamServer([frame[i:i+65533] for i in range(0, len(frame), 65533)] +
+                            [b"data: [DONE]\r\n\r\n"]) as client:
+        result = await client.complete([])
+        assert result.envelope == {"type": "reply", "text": text}
+
+
+@pytest.mark.asyncio
+async def test_oversized_tool_envelope_does_not_reach_agent_approval(tmp_path):
+    import httpx
+    from vision_daemon.config import load_config
+    from vision_daemon.integrity import IntegrityReport
+    from vision_daemon.main import create_app
+
+    envelope = '{"type":"tool_call","name":"gui_click_element","arguments":{"query":"Private fixture"}}'
+    fixture = StreamServer([event(envelope, finish="stop", metadata="x" * (520 * 1024)), b"data: [DONE]\n\n"])
+    async with fixture as local_llm:
+        cfg = replace(load_config(), data_dir=tmp_path,
+                      model=replace(load_config().model, port=local_llm.config.model.port))
+        calls = []
+
+        async def executor(operation, arguments):
+            calls.append((operation, arguments))
+            return {"ok": True}
+
+        app = create_app(cfg, llm_client=local_llm, desktop_executor=executor,
+                         integrity_report=IntegrityReport(True, True, "manifest.sha256", "a" * 64, 7))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+            response = await api.post("/api/ask", json={"text": "Please perform a visual action."})
+            result = response.json()
+            assert result["task_status"] == "failed"
+            assert result["inference_timing"] is None
+            assert "Private fixture" not in result["reply"]
+            assert not result["steps"] and not calls
+            assert (await api.get("/api/approvals")).json()["pending"] == []
+
+
+@pytest.mark.asyncio
+async def test_split_utf8_scalar_across_transport_chunks():
+    envelope = json.dumps({"type": "reply", "text": "Fixture 😀"}, ensure_ascii=False)
+    event_obj = {"choices": [{"index": 0, "delta": {"content": envelope}, "finish_reason": "stop"}]}
+    frame = ("data: " + json.dumps(event_obj, ensure_ascii=False) + "\r\n\r\n").encode()
+    split = frame.index("😀".encode()) + 2
+    async with StreamServer([frame[:split], frame[split:], b"data: [DONE]\r\n\r\n"]) as client:
+        result = await client.complete([])
+        assert result.envelope == {"type": "reply", "text": "Fixture 😀"}
