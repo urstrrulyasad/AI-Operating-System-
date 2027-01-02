@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Activity, ArrowUpRight, Battery, Check, ChevronRight, Cpu, Folder, Globe2, HardDrive, Maximize2, Mic, MicOff, Minimize2, Send, Settings, ShieldCheck, ShieldAlert, Square, Terminal, Wifi, WifiOff } from 'lucide-react';
 import {LiveWorkspacePreview} from './LiveWorkspacePreview';
+import { activePlayback } from '../types';
 import type { AgentState, AuditEntry, ChatEntry, InferenceProgress, IntegrityReport, SystemStats, ToolStep, VoiceStatus } from '../types';
 
 interface Props {
@@ -10,6 +11,7 @@ interface Props {
   messages: ChatEntry[]; tokensPerSec: number; llmOnline: boolean; compact: boolean;
   onOpenDesktop: () => void; modeSwitching?: boolean; modeError?: string; taskOutcome?: string;
   onToggleCompact: () => void; onToggleMute: () => void; onOpenTerminal: () => void;
+  onStopSpeech: (id: string) => void;
   onOpenSettings: () => void; onCancel: () => void; onSend: (text: string) => boolean | void;
 }
 
@@ -60,6 +62,7 @@ function Core({active}: {active: boolean}) {
 export const JarvisStatusHome: React.FC<Props> = (p) => {
   const [command,setCommand] = useState('');
   const [sideTab,setSideTab] = useState<'workspace'|'system'>('workspace');
+  const playback = p.connected ? activePlayback(p.voice) : null;
   const busy = ['thinking','executing','awaiting_approval','speaking'].includes(p.state);
   const active = p.connected && (busy || ['listening','transcribing','speaking'].includes(p.voice.state));
   const key = p.state === 'idle' ? p.voice.muted ? 'muted' : p.voice.state : p.state;
@@ -107,7 +110,10 @@ export const JarvisStatusHome: React.FC<Props> = (p) => {
         <Core active={active}/>
         <div className="core-status" role="status"><h1>{label}</h1><p>{!p.connected?'Reconnecting automatically. Use Super+N to switch to Desktop.':progress?progress.receiving?'Receiving model output':'Waiting for model output':p.activeTool?`${readable(p.activeTool)} in progress`:busy?'Processing your request':ready?'Say “Hey Vision” or enter a command.':'Enter a command or check voice settings.'}</p>{progress&&<p aria-hidden="true" data-testid="inference-elapsed">{progress.elapsedSeconds}s elapsed</p>}</div>
         {p.modeError&&<p role="alert" className="mode-error">{p.modeError}</p>}
-        {busy&&<button className="stop-task" onClick={p.onCancel}><Square size={13}/> Stop task</button>}
+        {(busy || playback) && <div className="flex gap-2">
+          {busy && <button type="button" className="stop-task" onClick={p.onCancel}><Square size={13}/> Stop task</button>}
+          {playback && <button key={playback} type="button" className="stop-task" onClick={() => p.onStopSpeech(playback)}>Stop speaking</button>}
+        </div>}
         <form className="command-entry" onSubmit={submit}>
           <Mic size={18}/><input aria-label="Ask Vision" placeholder={!p.connected?'Waiting for Vision Core…':busy?'Task in progress…':'Ask Vision to do anything supported…'} value={command} onChange={e=>setCommand(e.target.value)} disabled={!canSend} maxLength={4000}/>
           <button title="Send command" aria-label="Send command" type="submit" disabled={!canSend||!command.trim()}><Send size={18}/></button>

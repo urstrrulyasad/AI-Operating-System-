@@ -92,7 +92,13 @@ export interface AuditEntry {
   entry_hash: string;
 }
 
+export function activePlayback(voice: Pick<VoiceStatus, 'state' | 'playback_id'>) {
+  const id = voice.playback_id;
+  return voice.state === 'speaking' && typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) ? id : null;
+}
+
 export interface VoiceStatus {
+  playback_id?: string | null;
   enabled: boolean;
   state: string;
   wake_word: string;
