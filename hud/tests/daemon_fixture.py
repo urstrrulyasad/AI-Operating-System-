@@ -22,6 +22,8 @@ class FixtureModel:
     def __init__(self):
         self.reconnect_started = asyncio.Event()
         self.reconnect_release = asyncio.Event()
+        self.unknown_started = asyncio.Event()
+        self.unknown_release = asyncio.Event()
 
     async def health(self):
         return {"online": True, "model_id": "fixture", "preset": "fixture"}
@@ -37,6 +39,10 @@ class FixtureModel:
             self.reconnect_started.set()
             await self.reconnect_release.wait()
             return LLMResponse({"type": "reply", "text": "Reconnected fixture answer."}, "{}")
+        if text == "Perform unknown fixture approval.":
+            return LLMResponse({
+                "type": "tool_call", "name": "gui_click_element", "arguments": {"query": "Lost fixture receipt"},
+            }, "{}")
         if text in {"Perform a fixture approval.", "Perform another fixture approval.",
                     "Perform a final fixture approval."}:
             return LLMResponse({
@@ -46,12 +52,6 @@ class FixtureModel:
 
     async def aclose(self):
         pass
-
-
-async def executor(operation, arguments):
-    if operation != "gui_click_element" or arguments != {"query": "Fixture button"}:
-        raise AssertionError("Unexpected fixture action")
-    return {"ok": True, "clicked": "Fixture button"}
 
 
 async def unexpected_tool(*_args, **_kwargs):
@@ -88,6 +88,17 @@ def main():
                            hud_dist_dir=repo / "hud" / "dist")
         assert (cfg.hud_dist_dir / "index.html").is_file(), "Build HUD before running fixture"
         model = FixtureModel()
+        async def executor(operation, arguments):
+            if operation != "gui_click_element":
+                raise AssertionError("Unexpected fixture action")
+            if arguments == {"query": "Lost fixture receipt"}:
+                model.unknown_started.set()
+                await model.unknown_release.wait()
+                return {"ok": False, "outcome_unknown": True, "error": "Fixture receipt missing."}
+            if arguments != {"query": "Fixture button"}:
+                raise AssertionError("Unexpected fixture action")
+            return {"ok": True, "clicked": "Fixture button"}
+
         app = daemon_module.create_app(cfg, llm_client=model, desktop_executor=executor,
                                        integrity_report=IntegrityReport(True, True, "fixture", "a" * 64, 7))
         model.agent = app.state.agent
@@ -100,6 +111,17 @@ def main():
         async def release_reconnect():
             await asyncio.wait_for(model.reconnect_started.wait(), 3)
             model.reconnect_release.set()
+            return {"ok": True}
+
+        @app.post("/api/_fixture/unknown-started")
+        async def unknown_started():
+            await asyncio.wait_for(model.unknown_started.wait(), 3)
+            return {"ok": True}
+
+        @app.post("/api/_fixture/release-unknown")
+        async def release_unknown():
+            await asyncio.wait_for(model.unknown_started.wait(), 3)
+            model.unknown_release.set()
             return {"ok": True}
 
         print(f"READY {port}", flush=True)

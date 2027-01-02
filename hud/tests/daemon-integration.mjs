@@ -124,6 +124,30 @@ try {
   await confirm.waitFor({state:'hidden'});
   assert.equal((await api('/api/approvals')).pending.length,0);
   assert.equal(await auditExecutions(),1);
+
+  // An approved action has been dispatched. Disconnect before its receipt,
+  // replace the task, then let the synthetic receipt fail. The replacement
+  // reply is current, but the safety notice still needs to survive reconnect.
+  await ask('Perform unknown fixture approval.');
+  await confirm.waitFor();
+  await approve.click();
+  assert((await fetch(base+'/api/_fixture/unknown-started',{method:'POST'})).ok);
+  await disconnect();
+  const replacement = await fetch(base+'/api/voice/tasks',{
+    method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({text:'Explain replacement fixture.',replace_current:true}),
+  });
+  assert.equal(replacement.status,202);
+  assert((await fetch(base+'/api/_fixture/release-unknown',{method:'POST'})).ok);
+  await page.getByText('Fixture reply.',{exact:true}).waitFor();
+  const receiptNotice = page.getByRole('alert').getByText('A desktop action may have run. Check the desktop before retrying.',{exact:true});
+  await receiptNotice.waitFor();
+  await page.getByRole('button',{name:'Dismiss notice'}).click();
+  await receiptNotice.waitFor({state:'hidden'});
+  await disconnect();
+  await page.getByText('Fixture reply.',{exact:true}).waitFor();
+  assert.equal(await receiptNotice.count(),0,'dismissal survives reconnect');
+  assert.equal(await auditExecutions(),2,'no reauthorization or replay');
   assert.deepEqual(errors,[]);
   console.log('PASS: real HUD/daemon loopback: slow inference Stop, reconnect reply, pending approval disconnect, explicit approval, modal Stop');
 } finally {

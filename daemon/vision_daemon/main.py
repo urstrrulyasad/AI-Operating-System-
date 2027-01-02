@@ -238,6 +238,10 @@ def create_app(
         async with progress_changed:
             before = progress.state
             progress.observe(event)
+            if event.get("type") == "reply" and event.get("outcome_unknown") is True:
+                notice = progress.receipt_warning(str(event.get("session_id", "default")))
+                if notice is not None:
+                    event = {**event, "receipt_warning": notice}
             if progress.state != before:
                 progress_changed.notify_all()
         # Integrity/telemetry are global system signals. Task contents and approvals
@@ -270,6 +274,7 @@ def create_app(
     async def _telemetry_loop() -> None:
         while True:
             try:
+                progress.expire_receipt_warning()
                 if ws_manager.has_clients():
                     await ws_manager.broadcast({"type": "telemetry", "stats": await stats_reader.get()})
             except asyncio.CancelledError:
@@ -689,6 +694,7 @@ def create_app(
                 websocket, session_id=session_id, hello=lambda: {
                     "type": "hello",
                     "ask_receipts": True,
+                    "receipt_notices": True,
                     "version": __version__,
                     "session_id": session_id,
                     "model_id": cfg.model.id,
@@ -743,6 +749,15 @@ def create_app(
                         session_id=session_id,
                         source="hud",
                     )
+                elif mtype == "dismiss_receipt_warning":
+                    # Local acknowledgement is not action approval, retry,
+                    # or cancellation. Match exactly the current session/id.
+                    notice_id = data.get("id")
+                    if progress.dismiss_receipt_warning(session_id, notice_id):
+                        await ws_manager.broadcast({
+                            "type": "receipt_warning_dismissed", "id": notice_id,
+                            "session_id": session_id,
+                        }, session_id=session_id)
                 elif mtype == "cancel":
                     agent.cancel()
                 elif mtype == "stop_speech":

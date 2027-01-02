@@ -347,6 +347,30 @@ try {
   await command.press('Enter');
   assert.deepEqual(await page.evaluate(() => window.sent.at(-1)),{type:'ask',text:'Legacy local request',source:'text'});
   await page.waitForFunction(() => document.querySelector('[aria-label="Ask Vision"]').value === '');
+  await page.evaluate(() => window.links.at(-1).close());
+  await page.waitForFunction(() => window.links.length === 7);
+  const serverWarning = 'c'.repeat(32);
+  await page.evaluate(id => {
+    const ws = window.links.at(-1);
+    ws.open();
+    ws.receive({...window.hello,receipt_notices:true,session_id:'another-session',task_progress:{
+      state:'idle',outcome:'answered',reply:'New response',receipt_warning:{id,ttl_ms:600000}
+    }});
+  }, serverWarning);
+  await notice.waitFor();
+  await page.getByRole('button',{name:'Dismiss notice'}).click();
+  assert.deepEqual(await page.evaluate(() => window.sent.at(-1)),{type:'dismiss_receipt_warning',id:serverWarning});
+  assert(await notice.isVisible(),'await exact daemon acknowledgement');
+  await receive({type:'receipt_warning_dismissed',session_id:'other',id:serverWarning});
+  assert(await notice.isVisible());
+  await receive({type:'receipt_warning_dismissed',session_id:'another-session',id:'d'.repeat(32)});
+  assert(await notice.isVisible());
+  await receive({type:'receipt_warning_dismissed',session_id:'another-session',id:serverWarning});
+  await notice.waitFor({state:'hidden'});
+  await receive({type:'reply',session_id:'another-session',outcome_unknown:true,task_status:'failed',
+    text:'Unknown fixture',receipt_warning:{id:'e'.repeat(32),ttl_ms:800}});
+  await notice.waitFor();
+  await notice.waitFor({state:'hidden'});
   assert.deepEqual(errors,[]);
   console.log('PASS: handshake, mute/poll ordering, disconnect, approval cleanup, reconnect, draft delivery, playback-scoped stops and inference progress cleanup');
 } finally {
