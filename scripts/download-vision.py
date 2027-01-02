@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 from urllib.error import HTTPError, URLError
@@ -173,14 +174,52 @@ def download(directory, size, expected, parts):
     print(f"Verified {output} (SHA-256: {expected}). You can now remove the .vision-downloads cache.")
 
 
+def verify_local(path, expected):
+    """Read a retained image only; never fetch a new rolling release or write media."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Select a retained regular ISO file, not a device or link")
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_ISO:
+            raise ValueError("Invalid retained ISO size or file type")
+        count = 0
+        while block := source.read(BLOCK):
+            count += len(block)
+            if count > info.st_size:
+                raise ValueError("Retained ISO changed during verification")
+            digest.update(block)
+        final = os.fstat(source.fileno())
+        if count != info.st_size or final.st_size != info.st_size or final.st_mtime_ns != info.st_mtime_ns:
+            raise ValueError("Retained ISO changed during verification")
+    if digest.hexdigest() != expected:
+        raise ValueError("Retained ISO SHA-256 mismatch")
+    print(f"Verified retained ISO {path} (SHA-256: {expected}).")
+    print("Checksums detect corruption, not publisher identity. No signature verification.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", default="vision-dev", help="GitHub release tag (default: rolling development preview)")
     parser.add_argument("--output-dir", type=Path, default=Path.cwd())
     parser.add_argument("--check", action="store_true", help="Verify release metadata only; do not download the ISO")
+    parser.add_argument("--expected-sha256", help="Pin a previously recorded full ISO SHA-256 digest")
+    parser.add_argument("--verify-local", type=Path, help="Verify a retained ISO offline against --expected-sha256; no downloads or writes")
     args = parser.parse_args()
     try:
+        pinned = args.expected_sha256
+        if pinned is not None:
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", pinned):
+                raise ValueError("Expected exactly 64 hexadecimal SHA-256 characters")
+            pinned = pinned.lower()
+        if args.verify_local is not None:
+            if pinned is None or args.check:
+                raise ValueError("--verify-local requires --expected-sha256 and cannot be combined with --check")
+            verify_local(args.verify_local, pinned)
+            return 0
         info, expected, parts = release(args.tag)
+        if pinned is not None and expected != pinned:
+            raise ValueError("Release digest does not match the pinned ISO; no image downloaded. The rolling preview may have changed.")
         print(f"Vision OS {args.tag} / {info['commit']} / {info['iso_bytes']:,} bytes / {len(parts)} part(s)")
         print("Expected SHA-256:", expected)
         print("Checksums detect corruption, not publisher identity. No signature verification.")

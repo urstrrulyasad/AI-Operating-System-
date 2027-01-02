@@ -12,7 +12,7 @@ build obstacles as current failures. See the verification reports for historical
 | LLM task completion | Automated tool/desktop workflow and policy tests are available. | Re-run real GGUF evaluations, including compound tasks and adversarial refusals; measure completion, not merely valid JSON. |
 | Endurance | No new physical endurance run is asserted by this report. | Run 1h/8h/24h workload with memory, temperature, audio and networking observations. |
 | Signing & trusted boot | Ed25519 support exists; rolling development builds are unsigned. A writable root filesystem must not be equated with protection from compromised root. | Generate/protect maintainer keys and establish independent trust, signed release verification, and evaluate Secure Boot/dm-verity. |
-| Updates & recovery | Full ISO rebuild/repack workflow; no production-grade signed OTA and rollback guarantee. | Define and test supported migration, signed updates, recovery and backup paths. |
+| Updates & recovery | Full ISO rebuild/repack workflow; retained live ISO can be verified offline against a previously recorded digest; no production-grade signed OTA or in-place rollback guarantee. | Define and test supported migration, signed updates, recovery and backup paths. |
 | Dependencies | CI scans dependencies; multiple major-version Dependabot updates are pending review. | Review compatibility and CI for each major update rather than merging them blindly. |
 | SBOM | The ISO build now inventories the actual installed Debian/Python packages and hashes key runtime files; npm lockfile entries are labeled build inputs. | Review license obligations and vulnerability findings for each release, including firmware. |
 

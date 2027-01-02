@@ -158,3 +158,52 @@ def test_metadata_only_then_single_image_cli(tmp_path, monkeypatch):
     monkeypatch.setattr(downloader.sys, "argv", argv)
     assert downloader.main() == 0
     assert (output / ISO).read_bytes() == content
+
+
+def test_retained_image_verification_is_offline_and_read_only(tmp_path, monkeypatch):
+    image = tmp_path / ISO
+    content = b"retained previous image"
+    image.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+    def no_network(*args):
+        raise AssertionError("Offline verification must not use the network")
+    monkeypatch.setattr(downloader, "get", no_network)
+    argv = ["download-vision.py", "--verify-local", str(image)]
+    monkeypatch.setattr(downloader.sys, "argv", argv)
+    assert downloader.main() == 1
+    monkeypatch.setattr(downloader.sys, "argv", argv + ["--expected-sha256", digest.upper()])
+    mtime = image.stat().st_mtime_ns
+    assert downloader.main() == 0
+    assert image.read_bytes() == content and image.stat().st_mtime_ns == mtime
+    image.write_bytes(b"tampered retained image")
+    assert downloader.main() == 1
+    assert image.read_bytes() == b"tampered retained image"
+
+
+def test_pinned_rolling_digest_refuses_changed_release_before_iso_download(tmp_path, monkeypatch):
+    content, assets, responses, requests = fake_release(tmp_path, monkeypatch)
+    parts = [a for a in assets if a["name"].startswith(ISO + ".part-")]
+    dest = tmp_path / "result"
+    argv = ["download-vision.py", "--output-dir", str(dest), "--expected-sha256"]
+    monkeypatch.setattr(downloader.sys, "argv", argv + ["0" * 64])
+    assert downloader.main() == 1
+    assert all(f"/assets/{p['id']}" not in requests for p in parts)
+    assert not dest.exists()
+    monkeypatch.setattr(downloader.sys, "argv", argv + [hashlib.sha256(content).hexdigest()])
+    assert downloader.main() == 0
+    assert (dest / ISO).read_bytes() == content
+
+
+def test_retained_verification_rejects_nonfiles_and_links(tmp_path):
+    image = tmp_path / ISO
+    image.write_bytes(b"image")
+    digest = hashlib.sha256(b"image").hexdigest()
+    with pytest.raises(ValueError, match="regular ISO"):
+        downloader.verify_local(tmp_path, digest)
+    link = tmp_path / "linked.iso"
+    try:
+        link.symlink_to(image)
+    except OSError:
+        pytest.skip("Symlinks unavailable")
+    with pytest.raises(ValueError, match="regular ISO"):
+        downloader.verify_local(link, digest)
