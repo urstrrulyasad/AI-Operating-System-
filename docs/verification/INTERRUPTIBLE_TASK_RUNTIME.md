@@ -11,7 +11,13 @@ cancels pending approvals, interrupts the LLM client and terminates a shell
 process group started by the current task. A replacement waits until the active
 tool releases the execution lock. It does not undo side effects, terminate an
 unrelated desktop application or guarantee immediate termination of an external
-desktop action. Voice playback still uses echo suppression.
+desktop action. An unconfirmed voice Stop also suppresses speech from the
+old task while polling its actual result; it reports the missing confirmation
+and does not automatically authorize replacement. A confirmed Stop retains the
+normal replacement window. The voice loop uses a short 100 ms timeout for
+local task-status reads (including quiet-scan probes); an unavailable snapshot
+does not cancel or resubmit a task. Submission and cancellation deadlines are
+unchanged. Voice playback still uses echo suppression.
 
 The LLM service is capped at three logical CPU workers and 300% systemd CPU
 quota, with reduced batching and lower scheduling priority; the memory limit

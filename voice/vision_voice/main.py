@@ -255,6 +255,9 @@ def _compute_readiness(state: VoiceState, pw_ok: bool, daemon_ok: bool, stt_ok: 
     return "green"
 
 
+VOICE_TASK_STATUS_TIMEOUT = 0.1
+
+
 def _idle_task_probe(client: httpx.Client, url: str):
     """End only a quiet scan early. Never authorize playback from a probe:
     the main loop rechecks privacy, device, PTT and current task status first.
@@ -266,7 +269,7 @@ def _idle_task_probe(client: httpx.Client, url: str):
         if time.monotonic() < next_check:
             return False
         try:
-            status = client.get(url, timeout=0.1)
+            status = client.get(url, timeout=VOICE_TASK_STATUS_TIMEOUT)
         except httpx.HTTPError:
             # Leave retries to the regular loop on an unhealthy connection.
             next_check = float("inf")
@@ -318,6 +321,7 @@ def main() -> int:
     control_suspended = False
     task_client = httpx.Client(timeout=3.0, trust_env=False)
     active_task: str | None = None
+    silenced_task: str | None = None
     replace_next = False
     replace_until = 0.0
     wake_filter = WakeFilter(sample_rate, sealed_models=SEALED_MODELS if DEFAULT_CONFIG.exists() else None)
@@ -683,18 +687,23 @@ def main() -> int:
             # physical microphone available for a new wake word or PTT.
             if active_task and not is_ptt:
                 try:
-                    status = task_client.get(f"{daemon_url}/api/voice/tasks/{active_task}")
+                    # The endpoint reports a snapshot, not a wait for inference.
+                    # Bound the ordinary read as tightly as the quiet-scan
+                    # probe so a stalled response does not block a new PTT.
+                    status = task_client.get(f"{daemon_url}/api/voice/tasks/{active_task}",
+                                             timeout=VOICE_TASK_STATUS_TIMEOUT)
                     if status.status_code in (404, 423):
                         active_task = None
                         replace_next = False
                         diag["last_error"] = "Voice task is no longer available."
                     elif (data := finished_task_result(status)) is not None:
+                        completed_task = active_task
                         active_task = None
                         replace_next = False
                         reply = str(data.get("reply") or "Task result unavailable.")
                         diag["last_result"] = redact_log_text(reply)[:240]
                         _log(f"voice task outcome={data.get('task_status', 'unknown')}")
-                        if (data.get("task_status") != "cancelled" and not paused(force=True)
+                        if (completed_task != silenced_task and data.get("task_status") != "cancelled" and not paused(force=True)
                                 and prefs.get("always_speak", True) and tts.available()):
                             close_stream()
                             if not speak(reply):
@@ -915,6 +924,13 @@ def main() -> int:
                     continue
 
                 stop, new_command = parse_interruption(command)
+                if stop:
+                    # The user has asked to stop the current turn. Suppress its
+                    # speech even if the daemon never confirms the stop. Keep
+                    # polling an unconfirmed task so its real outcome is visible;
+                    # do not assume cancellation or authorize a replacement.
+                    silenced_task = active_task
+                    tts.interrupt()
                 if stop and not new_command:
                     try:
                         response = task_client.post(f"{daemon_url}/api/cancel")
@@ -928,7 +944,6 @@ def main() -> int:
                     # the replacement command or reset its short replacement window.
                     active_task = None
                     diag["task_pending"] = False
-                    tts.interrupt()
                     replace_next = True
                     replace_until = time.monotonic() + 10.0
                     set_state(VoiceState.INTERRUPTED, message="Stop requested. Ready for a new command.")
@@ -947,6 +962,7 @@ def main() -> int:
                     message = "Vision could not confirm the submitted task. Check task activity before retrying."
                 if task_id:
                     active_task = task_id
+                    silenced_task = None
                     diag["task_pending"] = True
                     replace_next = False
                     set_state(VoiceState.LISTENING_FOR_WAKE_WORD, transcript=command,
