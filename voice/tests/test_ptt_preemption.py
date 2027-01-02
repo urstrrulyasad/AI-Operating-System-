@@ -19,7 +19,7 @@ TONE = struct.pack("<1600h", *(int(3000 * math.sin(2 * math.pi * 1000 * i / 1600
 QUIET = bytes(3200)
 
 
-@pytest.mark.parametrize("preempt_at", ["followup_capture", "wake_recognition", "followup_recognition", "ptt_after_locked"])
+@pytest.mark.parametrize("preempt_at", ["followup_capture", "wake_recognition", "followup_recognition", "ptt_after_locked", "ptt_repeat_capture", "ptt_repeat_recognition", "ptt_repeat_validation"])
 def test_new_ptt_discards_old_wake_turn(tmp_path, monkeypatch, preempt_at):
     trigger = tmp_path / "vision-ptt.trigger"
     monkeypatch.setattr(voice, "_ptt_trigger_paths", lambda: [trigger])
@@ -40,6 +40,8 @@ def test_new_ptt_discards_old_wake_turn(tmp_path, monkeypatch, preempt_at):
         trigger.touch()
     else:
         monkeypatch.setattr(voice, "desktop_session_active", lambda: True)
+    if preempt_at.startswith("ptt_repeat"):
+        trigger.touch()
     monkeypatch.setattr(voice, "is_screen_locked", lambda: False)
     monkeypatch.setattr(voice, "load_voice_prefs", lambda: {"enabled": True, "always_speak": False})
     monkeypatch.setattr(voice, "pipewire_socket_available", lambda: True)
@@ -50,7 +52,14 @@ def test_new_ptt_discards_old_wake_turn(tmp_path, monkeypatch, preempt_at):
     sink_probe = Mock(return_value=[])
     monkeypatch.setattr("vision_voice.audio_io.list_audio_devices", sink_probe)
     monkeypatch.setattr(voice, "list_audio_devices", lambda _: [])
-    monkeypatch.setattr(voice, "get_source_state", lambda _: (True, False, "OK"))
+    revalidated = False
+    def source_state(_):
+        nonlocal revalidated
+        if preempt_at == "ptt_repeat_validation" and len(recognized) == 1 and not revalidated:
+            revalidated = True
+            trigger.touch()
+        return True, False, "OK"
+    monkeypatch.setattr(voice, "get_source_state", source_state)
     stt = Mock()
     stt.available.return_value = True
     monkeypatch.setattr(voice, "InterruptibleSTT", lambda _: stt)
@@ -97,7 +106,8 @@ def test_new_ptt_discards_old_wake_turn(tmp_path, monkeypatch, preempt_at):
             frames = iter([TONE] * 4 + [QUIET] * 6)
             def read_frame():
                 captures[index] += 1
-                if preempt_at == "followup_capture" and index == 1 and captures[index] == 1:
+                if ((preempt_at == "followup_capture" and index == 1)
+                        or (preempt_at == "ptt_repeat_capture" and index == 0)) and captures[index] == 1:
                     trigger.touch()
                 return next(frames)
             stream = object.__new__(PCMStream)
@@ -111,6 +121,13 @@ def test_new_ptt_discards_old_wake_turn(tmp_path, monkeypatch, preempt_at):
         index = len(recognized)
         recognized.append(hotwords)
         if index == 0:
+            if preempt_at == "ptt_repeat_capture":
+                return "open calculator" if len(captures) == 2 else "open terminal"
+            if preempt_at == "ptt_repeat_validation":
+                return "open terminal"
+            if preempt_at == "ptt_repeat_recognition":
+                trigger.touch()
+                return "open terminal"
             if preempt_at == "ptt_after_locked":
                 return "open calculator"
             if preempt_at == "wake_recognition":
@@ -138,6 +155,12 @@ def test_new_ptt_discards_old_wake_turn(tmp_path, monkeypatch, preempt_at):
         resumed_control.close.assert_called_once()
         reachable.assert_called_once_with("http://localhost:8080", resumed_control)
         assert client_factory.call_count == 3
+    elif preempt_at == "ptt_repeat_capture":
+        assert captures == [1, 10]
+        assert len(recognized) == 1
+    elif preempt_at in {"ptt_repeat_recognition", "ptt_repeat_validation"}:
+        assert captures == [10, 10]
+        assert len(recognized) == 2
     elif preempt_at == "followup_capture":
         assert captures == [10, 1, 10]
         assert len(recognized) == 2
